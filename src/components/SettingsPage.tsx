@@ -77,6 +77,42 @@ export default function SettingsPage({ settings, onChange }: Props) {
       </section>
 
       <section>
+        <h3>Sources</h3>
+        <p className="section-note">
+          Torrent sites Phlud has discovered. Switch one off to hide its results
+          everywhere.
+        </p>
+        {settings.known_sites.length === 0 ? (
+          <p className="section-note">
+            Search for something first — discovered sites will appear here.
+          </p>
+        ) : (
+          <div className="source-chips">
+            {settings.known_sites.map((site) => {
+              const enabled = !settings.disabled_sites.includes(site);
+              return (
+                <button
+                  key={site}
+                  type="button"
+                  className={`source-chip ${enabled ? "on" : "off"}`}
+                  onClick={() =>
+                    set({
+                      disabled_sites: enabled
+                        ? [...settings.disabled_sites, site]
+                        : settings.disabled_sites.filter((s) => s !== site),
+                    })
+                  }
+                >
+                  <span className="source-dot" aria-hidden="true" />
+                  {site}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      <section>
         <h3>About</h3>
         <p>
           Phlud is free and open source — every feature is unlimited, no account

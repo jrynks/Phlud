@@ -47,6 +47,10 @@ pub struct Settings {
     pub sort: u8,
     /// Recent search queries, most recent first (max 8).
     pub recent: Vec<String>,
+    /// Torrent sites discovered so far (populated as results arrive).
+    pub known_sites: Vec<String>,
+    /// Sites the user has switched off in Settings → Sources.
+    pub disabled_sites: Vec<String>,
 }
 
 impl Default for Settings {
@@ -60,6 +64,8 @@ impl Default for Settings {
             suggestions: true,
             sort: 0,
             recent: Vec::new(),
+            known_sites: Vec::new(),
+            disabled_sites: Vec::new(),
         }
     }
 }

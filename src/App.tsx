@@ -103,6 +103,21 @@ export default function App() {
     return () => mq.removeEventListener("change", apply);
   }, [settings]);
 
+  // ---- Remember discovered torrent sites (for Settings → Sources) --------
+  useEffect(() => {
+    if (!settings) return;
+    const found = results.torrents.map((t) => t.site).filter(Boolean);
+    const missing = found.filter((s) => !settings.known_sites.includes(s));
+    if (missing.length > 0) {
+      const next = {
+        ...settings,
+        known_sites: [...settings.known_sites, ...missing].sort(),
+      };
+      setSettings(next);
+      api.setSettings(next).catch(() => undefined);
+    }
+  }, [results.torrents, settings]);
+
   // ---- Online / offline ---------------------------------------------------
   useEffect(() => {
     const up = () => setOnline(true);
@@ -283,9 +298,19 @@ export default function App() {
   };
 
   // ---- Filtering & sorting ----------------------------------------------------
+  const disabledSites = useMemo(
+    () => new Set(settings?.disabled_sites ?? []),
+    [settings],
+  );
+
   const sites = useMemo(
-    () => [...new Set(results.torrents.map((t) => t.site).filter(Boolean))].sort(),
-    [results.torrents],
+    () =>
+      [
+        ...new Set(
+          results.torrents.map((t) => t.site).filter((s) => s && !disabledSites.has(s)),
+        ),
+      ].sort(),
+    [results.torrents, disabledSites],
   );
   const kinds = useMemo(
     () => [...new Set(results.torrents.map((t) => t.kind).filter(Boolean))].sort(),
@@ -294,6 +319,7 @@ export default function App() {
 
   const visible = useMemo(() => {
     let list = results.torrents;
+    if (disabledSites.size > 0) list = list.filter((t) => !disabledSites.has(t.site));
     if (filters.site) list = list.filter((t) => t.site === filters.site);
     if (filters.kind) list = list.filter((t) => t.kind === filters.kind);
     if (filters.verifiedOnly) list = list.filter((t) => t.verified);
@@ -310,7 +336,7 @@ export default function App() {
     }
     const sorted = [...list].sort((a, b) => compare(a, b, sort));
     return sortAsc && sort !== 2 ? sorted.reverse() : sorted;
-  }, [results.torrents, filters, sort, sortAsc]);
+  }, [results.torrents, filters, sort, sortAsc, disabledSites]);
 
   const onColumnSort = (next: SortOrder) => {
     if (next === sort) {
@@ -427,7 +453,7 @@ export default function App() {
               <input
                 ref={searchInputRef}
                 type="text"
-                placeholder="Search torrents…  (press / to focus)"
+                placeholder="Search torrents…"
                 value={query}
                 autoComplete="off"
                 onChange={(e) => onQueryChange(e.target.value)}
@@ -443,6 +469,9 @@ export default function App() {
                   }, 150)
                 }
               />
+              <span className="kbd-hint" aria-hidden="true">
+                <kbd>/</kbd>
+              </span>
               {showSuggestions && (
                 <ul className="suggestions">
                   {suggestions.map((s, i) => (

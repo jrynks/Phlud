@@ -22,6 +22,8 @@ export interface Settings {
   suggestions: boolean;
   sort: number; // SortOrder 0..4
   recent: string[];
+  known_sites: string[];
+  disabled_sites: string[];
 }
 
 export interface SearchReply {
