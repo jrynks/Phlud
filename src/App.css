@@ -1087,3 +1087,19 @@ main h2 {
 .tag-row input:nth-child(2) {
   flex: 1;
 }
+
+/* ---- Sources: removable chip items ---------------------------------------- */
+.source-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.source-remove {
+  font-size: 10px;
+  opacity: 0.6;
+}
+
+.source-remove:hover {
+  opacity: 1;
+}

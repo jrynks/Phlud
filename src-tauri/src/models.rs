@@ -59,6 +59,8 @@ pub struct Settings {
     pub known_sites: Vec<String>,
     /// Sites the user has switched off in Settings → Sources.
     pub disabled_sites: Vec<String>,
+    /// Sites the user removed for good; never rediscovered.
+    pub hidden_sites: Vec<String>,
     /// Where downloads are saved. Empty = system Downloads folder.
     pub download_dir: String,
     /// Named download destinations; picking a tag files the download under it.
@@ -78,6 +80,7 @@ impl Default for Settings {
             recent: Vec::new(),
             known_sites: Vec::new(),
             disabled_sites: Vec::new(),
+            hidden_sites: Vec::new(),
             download_dir: String::new(),
             download_tags: Vec::new(),
         }

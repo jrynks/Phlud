@@ -19,10 +19,20 @@ fn saved_path() -> Option<PathBuf> {
 }
 
 pub fn load_settings() -> Settings {
-    settings_path()
+    let mut settings = settings_path()
         .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Older builds could accumulate duplicates in these lists; clean on load.
+    let dedupe = |v: &mut Vec<String>| {
+        let mut seen = std::collections::HashSet::new();
+        v.retain(|s| seen.insert(s.clone()));
+    };
+    dedupe(&mut settings.known_sites);
+    dedupe(&mut settings.disabled_sites);
+    dedupe(&mut settings.hidden_sites);
+    settings.known_sites.sort();
+    settings
 }
 
 pub fn save_settings(settings: &Settings) -> Result<(), String> {

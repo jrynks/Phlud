@@ -112,11 +112,14 @@ export default function App() {
   useEffect(() => {
     if (!settings) return;
     const found = results.torrents.map((t) => t.site).filter(Boolean);
-    const missing = found.filter((s) => !settings.known_sites.includes(s));
+    const hidden = new Set(settings.hidden_sites);
+    const missing = [
+      ...new Set(found.filter((s) => !settings.known_sites.includes(s) && !hidden.has(s))),
+    ];
     if (missing.length > 0) {
       const next = {
         ...settings,
-        known_sites: [...settings.known_sites, ...missing].sort(),
+        known_sites: [...new Set([...settings.known_sites, ...missing])].sort(),
       };
       setSettings(next);
       api.setSettings(next).catch(() => undefined);

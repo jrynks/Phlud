@@ -29,6 +29,7 @@ export interface Settings {
   recent: string[];
   known_sites: string[];
   disabled_sites: string[];
+  hidden_sites: string[]; // removed for good; never rediscovered
   download_dir: string; // empty = system Downloads folder
   download_tags: DownloadTag[];
 }

@@ -92,21 +92,37 @@ export default function SettingsPage({ settings, onChange }: Props) {
             {settings.known_sites.map((site) => {
               const enabled = !settings.disabled_sites.includes(site);
               return (
-                <button
-                  key={site}
-                  type="button"
-                  className={`source-chip ${enabled ? "on" : "off"}`}
-                  onClick={() =>
-                    set({
-                      disabled_sites: enabled
-                        ? [...settings.disabled_sites, site]
-                        : settings.disabled_sites.filter((s) => s !== site),
-                    })
-                  }
-                >
-                  <span className="source-dot" aria-hidden="true" />
-                  {site}
-                </button>
+                <span className="source-item" key={site}>
+                  <button
+                    type="button"
+                    className={`source-chip ${enabled ? "on" : "off"}`}
+                    title={enabled ? "Click to hide results from this site" : "Click to show results again"}
+                    onClick={() =>
+                      set({
+                        disabled_sites: enabled
+                          ? [...settings.disabled_sites, site]
+                          : settings.disabled_sites.filter((s) => s !== site),
+                      })
+                    }
+                  >
+                    <span className="source-dot" aria-hidden="true" />
+                    {site}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn source-remove"
+                    title="Remove this source for good"
+                    onClick={() =>
+                      set({
+                        known_sites: settings.known_sites.filter((s) => s !== site),
+                        hidden_sites: [...settings.hidden_sites, site],
+                        disabled_sites: settings.disabled_sites.filter((s) => s !== site),
+                      })
+                    }
+                  >
+                    ✕
+                  </button>
+                </span>
               );
             })}
           </div>
