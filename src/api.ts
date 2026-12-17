@@ -50,5 +50,6 @@ export const api = {
 
   listNetworkFolders: () => invoke<NetworkFolder[]>("list_network_folders"),
 
-  connectSmbShare: (url: string) => invoke<string>("connect_smb_share", { url }),
+  connectSmbShare: (url: string, username?: string, password?: string) =>
+    invoke<string>("connect_smb_share", { url, username: username ?? null, password: password ?? null }),
 };

@@ -521,29 +521,115 @@ pub fn list_network_folders() -> Vec<NetworkFolder> {
     out
 }
 
-/// Mount an smb:// URL on demand (Linux: gvfs, which handles the credentials
-/// dialog and keyring). Returns the POSIX mount path once connected.
+/// Parse "smb://host/share" into (host, Option<share>).
+fn parse_smb_url(url: &str) -> (String, Option<String>) {
+    let rest = url.trim_start_matches("smb://").trim_end_matches('/');
+    let mut parts = rest.splitn(2, '/');
+    let host = parts.next().unwrap_or("").to_string();
+    let share = parts.next().map(|s| s.to_string()).filter(|s| !s.is_empty());
+    (host, share)
+}
+
+/// The uid/gid from XDG_RUNTIME_DIR (/run/user/<uid>), for cifs mount options.
+fn runtime_uid_gid() -> (String, String, Option<std::path::PathBuf>) {
+    if let Some(dir) = dirs::runtime_dir() {
+        if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+            if name.chars().all(|c| c.is_ascii_digit()) {
+                return (
+                    name.to_string(),
+                    name.to_string(),
+                    Some(dir.join("phlud-shares")),
+                );
+            }
+        }
+        return ("1000".into(), "1000".into(), Some(dir.join("phlud-shares")));
+    }
+    ("1000".into(), "1000".into(), None)
+}
+
+/// True when `path` currently appears in /proc/mounts.
+fn is_mounted(path: &str) -> bool {
+    std::fs::read_to_string("/proc/mounts")
+        .map(|m| {
+            m.lines().any(|line| {
+                line.split_whitespace().nth(1) == Some(path)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Mount an smb:// URL on demand. With credentials, a direct CIFS mount via
+/// pkexec (graphical password prompt, real POSIX path). Without, falls back
+/// to `gio mount` so the desktop can show its credentials dialog.
+/// Returns the POSIX mount path once connected.
 #[tauri::command]
-pub async fn connect_smb_share(url: String) -> Result<String, String> {
+pub async fn connect_smb_share(
+    url: String,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<String, String> {
     let url = url.trim().trim_end_matches('/');
     let url = if url.contains("://") {
-        url.to_string()
-    } else {
         format!("smb://{url}")
+    } else {
+        url.to_string()
     };
+    let (host, share) = parse_smb_url(&url);
+    if host.is_empty() {
+        return Err("missing host in smb URL".to_string());
+    }
     #[cfg(target_os = "linux")]
     {
-        // Kick off the mount; gvfs shows its own credential prompt when needed.
-        let status = tokio::process::Command::new("gio")
+        // With credentials and a concrete share, do a direct CIFS mount via
+        // pkexec: the desktop shows a graphical password prompt and the result
+        // is a real POSIX path librqbit can write to.
+        if let (Some(user), Some(pass)) = (
+            username.as_deref().filter(|u| !u.trim().is_empty()),
+            password.as_deref(),
+        ) {
+            if let Some(share) = share.as_deref() {
+                let (uid, gid, base) = runtime_uid_gid();
+                let base = base.ok_or("no XDG_RUNTIME_DIR")?;
+                std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+                let point = base.join(format!("{host}-{share}"));
+                let point_str = point.display().to_string();
+                if is_mounted(&point_str) {
+                    return Ok(point_str);
+                }
+                std::fs::create_dir_all(&point).ok();
+                let opts = format!(
+                    "username={user},password={pass},uid={uid},gid={gid},file_mode=0664,dir_mode=0775,nofail,vers=3.0"
+                );
+                let out = tokio::process::Command::new("pkexec")
+                    .args([
+                        "/sbin/mount.cifs",
+                        &format!("//{host}/{share}"),
+                        &point_str,
+                        "-o",
+                        &opts,
+                    ])
+                    .output()
+                    .await
+                    .map_err(|e| format!("pkexec failed: {e}"))?;
+                if out.status.success() && is_mounted(&point_str) {
+                    return Ok(point_str);
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if stderr.is_empty() {
+                    format!("CIFS mount of //{host}/{share} failed — check the username and password.")
+                } else {
+                    format!("CIFS mount failed: {stderr}")
+                });
+            }
+        }
+        // No credentials: let the desktop handle it (gvfs credentials dialog).
+        let _ = tokio::process::Command::new("gio")
             .arg("mount")
             .arg(&url)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
-            .await
-            .map_err(|e| format!("gio not available: {e}"))?
-            .status;
-        let _ = status; // a failed mount shows up as "no new mount point" below
+            .await;
         // Find the mount point gvfs created for this server.
         let listing = tokio::process::Command::new("gio")
             .args(["mount", "-l"])
@@ -576,7 +662,7 @@ pub async fn connect_smb_share(url: String) -> Result<String, String> {
             }
         }
         Err(format!(
-            "{url} is not mounted yet — check for a credentials prompt, or type the full share path (smb://server/share)."
+            "{url} is not mounted yet. Type the full share path (smb://server/share) and use “Connect with credentials” if the server requires a login."
         ))
     }
     #[cfg(target_os = "macos")]

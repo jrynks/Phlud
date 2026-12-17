@@ -1114,3 +1114,15 @@ main h2 {
 .net-manual input {
   flex: 1;
 }
+
+/* ---- Network picker: credentials row -------------------------------------- */
+.net-creds {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.net-creds input {
+  flex: 1;
+  min-width: 0;
+}
