@@ -521,13 +521,28 @@ pub fn list_network_folders() -> Vec<NetworkFolder> {
     out
 }
 
-/// Parse "smb://host/share" into (host, Option<share>).
-fn parse_smb_url(url: &str) -> (String, Option<String>) {
-    let rest = url.trim_start_matches("smb://").trim_end_matches('/');
+/// Parse "smb://host/share/subpath" into (host, Option<share>, Option<subpath>).
+fn parse_smb_url(url: &str) -> (String, Option<String>, Option<String>) {
+    let mut rest = url.trim();
+    while let Some(stripped) = rest.strip_prefix("smb://") {
+        rest = stripped; // tolerate repeated smb:// prefixes
+    }
+    let rest = rest.trim_end_matches('/');
     let mut parts = rest.splitn(2, '/');
     let host = parts.next().unwrap_or("").to_string();
-    let share = parts.next().map(|s| s.to_string()).filter(|s| !s.is_empty());
-    (host, share)
+    let share = parts
+        .next()
+        .map(|s| s.trim_start_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+    let (share, subpath) = match share {
+        Some(s) => {
+            let mut it = s.splitn(2, '/');
+            let share = it.next().unwrap_or("").to_string();
+            (if share.is_empty() { None } else { Some(share) }, it.next().filter(|p| !p.is_empty()).map(|p| p.to_string()))
+        }
+        None => (None, None),
+    };
+    (host, share, subpath)
 }
 
 /// The uid/gid from XDG_RUNTIME_DIR (/run/user/<uid>), for cifs mount options.
@@ -570,11 +585,11 @@ pub async fn connect_smb_share(
 ) -> Result<String, String> {
     let url = url.trim().trim_end_matches('/');
     let url = if url.contains("://") {
-        format!("smb://{url}")
-    } else {
         url.to_string()
+    } else {
+        format!("smb://{url}")
     };
-    let (host, share) = parse_smb_url(&url);
+    let (host, share, subpath) = parse_smb_url(&url);
     if host.is_empty() {
         return Err("missing host in smb URL".to_string());
     }
@@ -593,33 +608,43 @@ pub async fn connect_smb_share(
                 std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
                 let point = base.join(format!("{host}-{share}"));
                 let point_str = point.display().to_string();
-                if is_mounted(&point_str) {
-                    return Ok(point_str);
+                if !is_mounted(&point_str) {
+                    std::fs::create_dir_all(&point).ok();
+                    let opts = format!(
+                        "username={user},password={pass},uid={uid},gid={gid},file_mode=0664,dir_mode=0775,nofail"
+                    );
+                    let out = tokio::process::Command::new("pkexec")
+                        .args([
+                            "/sbin/mount.cifs",
+                            &format!("//{host}/{share}"),
+                            &point_str,
+                            "-o",
+                            &opts,
+                        ])
+                        .output()
+                        .await
+                        .map_err(|e| format!("pkexec failed: {e}"))?;
+                    if !out.status.success() || !is_mounted(&point_str) {
+                        let stderr =
+                            String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        return Err(if stderr.is_empty() {
+                            format!("CIFS mount of //{host}/{share} failed — check the username and password.")
+                        } else {
+                            format!("CIFS mount failed: {stderr}")
+                        });
+                    }
                 }
-                std::fs::create_dir_all(&point).ok();
-                let opts = format!(
-                    "username={user},password={pass},uid={uid},gid={gid},file_mode=0664,dir_mode=0775,nofail,vers=3.0"
-                );
-                let out = tokio::process::Command::new("pkexec")
-                    .args([
-                        "/sbin/mount.cifs",
-                        &format!("//{host}/{share}"),
-                        &point_str,
-                        "-o",
-                        &opts,
-                    ])
-                    .output()
-                    .await
-                    .map_err(|e| format!("pkexec failed: {e}"))?;
-                if out.status.success() && is_mounted(&point_str) {
-                    return Ok(point_str);
-                }
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                return Err(if stderr.is_empty() {
-                    format!("CIFS mount of //{host}/{share} failed — check the username and password.")
-                } else {
-                    format!("CIFS mount failed: {stderr}")
-                });
+                // Optional subfolder inside the share (e.g. Videos/Downloads).
+                let target = match subpath.as_deref() {
+                    Some(sub) => {
+                        let target = point.join(sub);
+                        std::fs::create_dir_all(&target)
+                            .map_err(|e| format!("could not create {sub}: {e}"))?;
+                        target
+                    }
+                    None => point.clone(),
+                };
+                return Ok(target.display().to_string());
             }
         }
         // No credentials: let the desktop handle it (gvfs credentials dialog).

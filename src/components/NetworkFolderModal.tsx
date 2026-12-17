@@ -42,10 +42,9 @@ export default function NetworkFolderModal({ title, onPick, onClose }: Props) {
       );
       onPick(path);
     } catch (e) {
-      const msg = String(e);
-      setError(msg);
-      // Servers that need a login fail the anonymous attempt; offer creds.
-      if (!msg.toLowerCase().includes("credential")) setShowCreds(true);
+      setError(String(e));
+      // Any failure usually means the server needs a login; offer creds.
+      setShowCreds(true);
     } finally {
       setConnecting(null);
     }
