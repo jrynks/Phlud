@@ -273,6 +273,7 @@ pub fn run() {
             downloads::remove_download,
             downloads::reveal_path,
             downloads::list_network_folders,
+            downloads::connect_smb_share,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

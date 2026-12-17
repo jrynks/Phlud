@@ -1103,3 +1103,14 @@ main h2 {
 .source-remove:hover {
   opacity: 1;
 }
+
+/* ---- Network picker: manual connect row ----------------------------------- */
+.net-manual {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.net-manual input {
+  flex: 1;
+}

@@ -16,6 +16,7 @@ export interface Torrent {
 export interface NetworkFolder {
   label: string;
   path: string;
+  kind: "mount" | "smb"; // mount = POSIX path; smb = mount on demand
 }
 
 export interface DownloadTag {

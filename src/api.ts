@@ -49,4 +49,6 @@ export const api = {
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
 
   listNetworkFolders: () => invoke<NetworkFolder[]>("list_network_folders"),
+
+  connectSmbShare: (url: string) => invoke<string>("connect_smb_share", { url }),
 };

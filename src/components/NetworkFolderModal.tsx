@@ -9,11 +9,15 @@ interface Props {
 }
 
 /**
- * Lists network folders (SMB/NFS/SSHFS shares, gvfs mounts, mapped drives)
- * detected on this machine so the user can file downloads there.
+ * Lists network locations for download destinations: mounted shares (POSIX
+ * paths) and SMB servers discovered on the LAN. smb:// entries are mounted
+ * on demand (the desktop shows its credentials prompt when needed).
  */
 export default function NetworkFolderModal({ title, onPick, onClose }: Props) {
   const [folders, setFolders] = useState<NetworkFolder[] | null>(null);
+  const [connecting, setConnecting] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [manual, setManual] = useState("");
 
   useEffect(() => {
     api
@@ -21,6 +25,19 @@ export default function NetworkFolderModal({ title, onPick, onClose }: Props) {
       .then(setFolders)
       .catch(() => setFolders([]));
   }, []);
+
+  const connect = async (url: string) => {
+    setConnecting(url);
+    setError(null);
+    try {
+      const path = await api.connectSmbShare(url);
+      onPick(path);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setConnecting(null);
+    }
+  };
 
   return (
     <div
@@ -33,12 +50,11 @@ export default function NetworkFolderModal({ title, onPick, onClose }: Props) {
           {title}
         </p>
         {folders === null ? (
-          <p className="section-note">Scanning for network shares…</p>
+          <p className="section-note">Scanning the network…</p>
         ) : folders.length === 0 ? (
           <p className="section-note">
-            No network shares detected. Mount a share or connect to a server in
-            your file manager, then reopen this list — or type a path directly,
-            e.g. \\server\share or /mnt/nas.
+            No network shares detected. Connect a server below, or type a path
+            directly — e.g. \\server\share or /mnt/nas.
           </p>
         ) : (
           <div className="tag-choices">
@@ -46,14 +62,39 @@ export default function NetworkFolderModal({ title, onPick, onClose }: Props) {
               <button
                 key={f.path}
                 className="tag-choice"
-                onClick={() => onPick(f.path)}
+                disabled={connecting !== null}
+                onClick={() =>
+                  f.kind === "smb" ? connect(f.path) : onPick(f.path)
+                }
               >
-                <span className="tag-choice-name">{f.label}</span>
+                <span className="tag-choice-name">
+                  {connecting === f.path ? "Connecting…" : f.label}
+                </span>
                 <span className="tag-choice-folder">{f.path}</span>
               </button>
             ))}
           </div>
         )}
+
+        <div className="net-manual">
+          <input
+            type="text"
+            value={manual}
+            placeholder="smb://server/share"
+            onChange={(e) => setManual(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && manual.trim() && connect(manual.trim())}
+          />
+          <button
+            className="btn"
+            disabled={!manual.trim() || connecting !== null}
+            onClick={() => connect(manual.trim())}
+          >
+            {connecting && connecting === manual.trim() ? "Connecting…" : "Connect"}
+          </button>
+        </div>
+
+        {error && <p className="dl-error">{error}</p>}
+
         <div className="modal-actions">
           <button className="btn" onClick={onClose}>
             Close

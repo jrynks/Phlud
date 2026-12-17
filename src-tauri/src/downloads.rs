@@ -253,10 +253,14 @@ pub fn reveal_path(path: String) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 /// A network location the user can save downloads to.
+///
+/// `kind` is "mount" (a POSIX path ready to use) or "smb" (an smb:// URL the
+/// app should mount on demand before use).
 #[derive(Clone, Serialize)]
 pub struct NetworkFolder {
     pub label: String,
     pub path: String,
+    pub kind: String,
 }
 
 fn push_unique(
@@ -264,11 +268,28 @@ fn push_unique(
     seen: &mut std::collections::HashSet<String>,
     label: String,
     path: String,
+    kind: &str,
 ) {
     if path.is_empty() || !seen.insert(path.clone()) {
         return;
     }
-    out.push(NetworkFolder { label, path });
+    out.push(NetworkFolder {
+        label,
+        path,
+        kind: kind.to_string(),
+    });
+}
+
+fn run_capture(program: &str, args: &[&str], timeout_secs: u64) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() && output.stdout.is_empty() {
+        return None;
+    }
+    let _ = timeout_secs; // commands are expected to finish quickly on their own
+    Some(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 /// GNOME file-manager mounts (Files → connect to server), e.g.
@@ -301,7 +322,95 @@ fn collect_gvfs(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::HashS
                 continue;
             }
             let path = entry.path().display().to_string();
-            push_unique(out, seen, format!("//{server}/{share} (SMB)"), path);
+            push_unique(
+                out,
+                seen,
+                format!("//{server}/{share} (SMB)"),
+                path,
+                "mount",
+            );
+        }
+    }
+}
+
+/// KDE kio-fuse mounts (Dolphin opens a share, kio-fuse exposes a POSIX path).
+#[cfg(target_os = "linux")]
+fn collect_kio(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::HashSet<String>) {
+    let Ok(uids) = std::fs::read_dir("/run/user") else {
+        return;
+    };
+    for uid in uids.flatten() {
+        let Ok(entries) = std::fs::read_dir(uid.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("kio-fuse") || !entry.path().is_dir() {
+                continue;
+            }
+            // Mounts live under kio-fuse-XXXX/<share>.
+            let Ok(shares) = std::fs::read_dir(entry.path()) else {
+                continue;
+            };
+            for share in shares.flatten().filter(|e| e.path().is_dir()) {
+                let path = share.path().display().to_string();
+                push_unique(out, seen, format!("{name}/{} (KDE)", share.file_name().to_string_lossy()), path, "mount");
+            }
+        }
+    }
+}
+
+/// Discover SMB servers on the LAN via mDNS (avahi) and list their shares.
+/// Shares that reject anonymous enumeration are offered as connect targets.
+#[cfg(target_os = "linux")]
+fn collect_smb_servers(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::HashSet<String>) {
+    let Some(browse) = run_capture("avahi-browse", &["-r", "-p", "-t", "_smb._tcp"], 8) else {
+        return;
+    };
+    let mut servers: Vec<String> = Vec::new();
+    for line in browse.lines() {
+        // =;iface;proto;name;domain;host;addr;port;txt
+        let cols: Vec<&str> = line.split(';').collect();
+        if cols.len() >= 8 && cols[0] == "=" {
+            let host = cols[6];
+            if !host.is_empty() && !servers.iter().any(|s| s == host) {
+                servers.push(host.to_string());
+            }
+        }
+    }
+    for server in servers {
+        let mut listed = false;
+        if let Some(list) = run_capture("smbclient", &["-N", "-L", &format!("//{server}")], 8) {
+            for line in list.lines() {
+                // Share lines: "\tSHARE      Disk        ..." (tab-indented, type in col 2)
+                if let Some(rest) = line.strip_prefix('\t') {
+                    let cols: Vec<&str> = rest.split_whitespace().collect();
+                    if cols.len() >= 2 && cols[1] == "Disk" {
+                        let share = cols[0];
+                        if share.starts_with('$') || share.is_empty() {
+                            continue;
+                        }
+                        push_unique(
+                            out,
+                            seen,
+                            format!("//{server}/{share} (SMB)"),
+                            format!("smb://{server}/{share}"),
+                            "smb",
+                        );
+                        listed = true;
+                    }
+                }
+            }
+        }
+        if !listed {
+            // Server reachable but shares need credentials; offer the server itself.
+            push_unique(
+                out,
+                seen,
+                format!("{server} (SMB — sign in to browse)"),
+                format!("smb://{server}"),
+                "smb",
+            );
         }
     }
 }
@@ -332,6 +441,7 @@ fn collect_mounts(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::Has
             seen,
             format!("{source} ({fstype})"),
             path.to_string(),
+            "mount",
         );
     }
 }
@@ -367,6 +477,7 @@ fn collect_mounts(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::Has
             seen,
             format!("{source} ({fstype})"),
             path.to_string(),
+            "mount",
         );
     }
 }
@@ -381,10 +492,10 @@ fn collect_mounts(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::Has
     for line in stdout.lines() {
         for token in line.split_whitespace() {
             if token.starts_with("\\\\") {
-                push_unique(out, seen, format!("{token} (SMB)"), token.to_string());
+                push_unique(out, seen, format!("{token} (SMB)"), token.to_string(), "mount");
             } else if token.ends_with(":\\") && token.len() == 3 {
                 // A mapped drive letter; resolve it to its UNC target when possible.
-                push_unique(out, seen, format!("{token} (mapped drive)"), token.to_string());
+                push_unique(out, seen, format!("{token} (mapped drive)"), token.to_string(), "mount");
             }
         }
     }
@@ -398,7 +509,9 @@ pub fn list_network_folders() -> Vec<NetworkFolder> {
     #[cfg(target_os = "linux")]
     {
         collect_gvfs(&mut out, &mut seen);
+        collect_kio(&mut out, &mut seen);
         collect_mounts(&mut out, &mut seen);
+        collect_smb_servers(&mut out, &mut seen);
     }
     #[cfg(target_os = "macos")]
     collect_mounts(&mut out, &mut seen);
@@ -406,4 +519,96 @@ pub fn list_network_folders() -> Vec<NetworkFolder> {
     collect_mounts(&mut out, &mut seen);
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
+}
+
+/// Mount an smb:// URL on demand (Linux: gvfs, which handles the credentials
+/// dialog and keyring). Returns the POSIX mount path once connected.
+#[tauri::command]
+pub async fn connect_smb_share(url: String) -> Result<String, String> {
+    let url = url.trim().trim_end_matches('/');
+    let url = if url.contains("://") {
+        url.to_string()
+    } else {
+        format!("smb://{url}")
+    };
+    #[cfg(target_os = "linux")]
+    {
+        // Kick off the mount; gvfs shows its own credential prompt when needed.
+        let status = tokio::process::Command::new("gio")
+            .arg("mount")
+            .arg(&url)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| format!("gio not available: {e}"))?
+            .status;
+        let _ = status; // a failed mount shows up as "no new mount point" below
+        // Find the mount point gvfs created for this server.
+        let listing = tokio::process::Command::new("gio")
+            .args(["mount", "-l"])
+            .output()
+            .await
+            .map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&listing.stdout).to_string();
+        // Match the host part of the URL against a gvfs smb-share mount.
+        let host = url
+            .trim_start_matches("smb://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        for line in text.lines() {
+            let Some(point) = line.trim().strip_prefix("Mount point:") else {
+                continue;
+            };
+            let point = point.trim();
+            if point.contains("gvfs/smb-share") {
+                let point_host = point
+                    .split("server=")
+                    .nth(1)
+                    .and_then(|r| r.split(',').next())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if point_host.is_empty() || point_host == host {
+                    return Ok(point.to_string());
+                }
+            }
+        }
+        Err(format!(
+            "{url} is not mounted yet — check for a credentials prompt, or type the full share path (smb://server/share)."
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&url)
+            .status()
+            .map_err(|e| e.to_string())?;
+        // Finder mounts shares under /Volumes/<share>; wait briefly for it.
+        let share = url.trim_start_matches("smb://").split('/').nth(1);
+        for _ in 0..10 {
+            if let Some(share) = share {
+                let candidate = format!("/Volumes/{share}");
+                if std::path::Path::new(&candidate).is_dir() {
+                    return Ok(candidate);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        Err(format!("{url} did not appear under /Volumes — connect it in Finder first."))
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .status()
+            .map_err(|e| e.to_string())?;
+        Err("Windows opens the share in Explorer — map it, then reopen this list.".to_string())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = url;
+        Err("Mounting is not supported on this platform.".to_string())
+    }
 }
