@@ -13,6 +13,11 @@ export interface Torrent {
   id: string;
 }
 
+export interface NetworkFolder {
+  label: string;
+  path: string;
+}
+
 export interface DownloadTag {
   name: string;
   folder: string; // empty = default download dir

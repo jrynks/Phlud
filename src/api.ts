@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { DownloadInfo, SearchReply, Settings, Torrent } from "./types";
+import type { DownloadInfo, NetworkFolder, SearchReply, Settings, Torrent } from "./types";
 
 export const api = {
   newSession: () => invoke<string>("new_session"),
@@ -47,4 +47,6 @@ export const api = {
     invoke<void>("remove_download", { id, deleteFiles }),
 
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
+
+  listNetworkFolders: () => invoke<NetworkFolder[]>("list_network_folders"),
 };

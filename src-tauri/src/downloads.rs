@@ -247,3 +247,163 @@ pub async fn remove_download(
 pub fn reveal_path(path: String) -> Result<(), String> {
     open::that(&path).map(|_| ()).map_err(|e| e.to_string())
 }
+
+// ---------------------------------------------------------------------------
+// Network folders (NAS/SMB/NFS shares) available as download destinations
+// ---------------------------------------------------------------------------
+
+/// A network location the user can save downloads to.
+#[derive(Clone, Serialize)]
+pub struct NetworkFolder {
+    pub label: String,
+    pub path: String,
+}
+
+fn push_unique(
+    out: &mut Vec<NetworkFolder>,
+    seen: &mut std::collections::HashSet<String>,
+    label: String,
+    path: String,
+) {
+    if path.is_empty() || !seen.insert(path.clone()) {
+        return;
+    }
+    out.push(NetworkFolder { label, path });
+}
+
+/// GNOME file-manager mounts (Files → connect to server), e.g.
+/// /run/user/1000/gvfs/smb-share:server=NAS,share=Movies
+#[cfg(target_os = "linux")]
+fn collect_gvfs(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::HashSet<String>) {
+    let Ok(uids) = std::fs::read_dir("/run/user") else {
+        return;
+    };
+    for uid in uids.flatten() {
+        let Ok(entries) = std::fs::read_dir(uid.path().join("gvfs")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(rest) = name.strip_prefix("smb-share:") else {
+                continue;
+            };
+            let mut server = String::new();
+            let mut share = String::new();
+            for kv in rest.split(',') {
+                if let Some(v) = kv.strip_prefix("server=") {
+                    server = v.to_string();
+                }
+                if let Some(v) = kv.strip_prefix("share=") {
+                    share = v.to_string();
+                }
+            }
+            if server.is_empty() || share.is_empty() {
+                continue;
+            }
+            let path = entry.path().display().to_string();
+            push_unique(out, seen, format!("//{server}/{share} (SMB)"), path);
+        }
+    }
+}
+
+/// Network filesystems mounted via fstab/systemd, read from /proc/mounts.
+#[cfg(target_os = "linux")]
+fn collect_mounts(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::HashSet<String>) {
+    const NET_TYPES: &[&str] = &[
+        "cifs", "smb3", "smb2", "nfs", "nfs4", "davfs", "9p", "afpfs", "sshfs", "fuse.sshfs",
+    ];
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+        return;
+    };
+    for line in mounts.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let (source, path, fstype) = (cols[0], cols[1], cols[2]);
+        if !NET_TYPES.contains(&fstype) {
+            continue;
+        }
+        if !std::path::Path::new(path).is_dir() {
+            continue;
+        }
+        push_unique(
+            out,
+            seen,
+            format!("{source} ({fstype})"),
+            path.to_string(),
+        );
+    }
+}
+
+/// macOS network shares appear under /Volumes (smbfs/nfs/afp/webdav/sshfs).
+#[cfg(target_os = "macos")]
+fn collect_mounts(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::HashSet<String>) {
+    let Ok(mount) = std::process::Command::new("mount").output() else {
+        return;
+    };
+    let stdout = String::from_utf8_lossy(&mount.stdout);
+    for line in stdout.lines() {
+        // Format: <device> on <path> (<fstype>, ...)
+        let Some((left, rest)) = line.split_once(" on ") else {
+            continue;
+        };
+        let Some((path, tail)) = rest.split_once(" (") else {
+            continue;
+        };
+        let fstype = tail.split(',').next().unwrap_or("");
+        if !path.starts_with("/Volumes/") {
+            continue;
+        }
+        let network = ["nfs", "smbfs", "afp", "webdav", "osxfuse", "smb"]
+            .iter()
+            .any(|t| fstype.contains(t));
+        if !network {
+            continue;
+        }
+        let source = left.split(" @ ").next().unwrap_or(left).trim();
+        push_unique(
+            out,
+            seen,
+            format!("{source} ({fstype})"),
+            path.to_string(),
+        );
+    }
+}
+
+/// Windows: mapped drives and UNC paths from `net use`.
+#[cfg(windows)]
+fn collect_mounts(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::HashSet<String>) {
+    let Ok(net) = std::process::Command::new("net").args(["use"]).output() else {
+        return;
+    };
+    let stdout = String::from_utf8_lossy(&net.stdout);
+    for line in stdout.lines() {
+        for token in line.split_whitespace() {
+            if token.starts_with("\\\\") {
+                push_unique(out, seen, format!("{token} (SMB)"), token.to_string());
+            } else if token.ends_with(":\\") && token.len() == 3 {
+                // A mapped drive letter; resolve it to its UNC target when possible.
+                push_unique(out, seen, format!("{token} (mapped drive)"), token.to_string());
+            }
+        }
+    }
+}
+
+/// List network folders currently reachable on this machine.
+#[tauri::command]
+pub fn list_network_folders() -> Vec<NetworkFolder> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    #[cfg(target_os = "linux")]
+    {
+        collect_gvfs(&mut out, &mut seen);
+        collect_mounts(&mut out, &mut seen);
+    }
+    #[cfg(target_os = "macos")]
+    collect_mounts(&mut out, &mut seen);
+    #[cfg(windows)]
+    collect_mounts(&mut out, &mut seen);
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}

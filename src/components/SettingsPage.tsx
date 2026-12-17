@@ -1,6 +1,8 @@
+import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Settings } from "../types";
 import { SORT_NAMES } from "../types";
+import NetworkFolderModal from "./NetworkFolderModal";
 
 interface Props {
   settings: Settings;
@@ -9,6 +11,8 @@ interface Props {
 
 export default function SettingsPage({ settings, onChange }: Props) {
   const set = (patch: Partial<Settings>) => onChange({ ...settings, ...patch });
+  // Which folder field is picking from the network list: "default" or a tag index.
+  const [netTarget, setNetTarget] = useState<"default" | number | null>(null);
   return (
     <div className="settings-page">
       <h2>Settings</h2>
@@ -154,6 +158,14 @@ export default function SettingsPage({ settings, onChange }: Props) {
             >
               Choose…
             </button>
+            <button
+              type="button"
+              className="btn"
+              title="Pick a network folder"
+              onClick={() => setNetTarget("default")}
+            >
+              🌐 Network
+            </button>
           </div>
         </label>
 
@@ -210,6 +222,14 @@ export default function SettingsPage({ settings, onChange }: Props) {
               </button>
               <button
                 type="button"
+                className="btn"
+                title="Pick a network folder"
+                onClick={() => setNetTarget(i)}
+              >
+                🌐
+              </button>
+              <button
+                type="button"
                 className="btn danger"
                 onClick={() =>
                   set({
@@ -231,6 +251,29 @@ export default function SettingsPage({ settings, onChange }: Props) {
         >
           ＋ Add tag
         </button>
+
+        {netTarget !== null && (
+          <NetworkFolderModal
+            title={
+              netTarget === "default"
+                ? "Default download folder"
+                : `Folder for “${settings.download_tags[netTarget]?.name || "tag"}”`
+            }
+            onPick={(path) => {
+              if (netTarget === "default") {
+                set({ download_dir: path });
+              } else {
+                set({
+                  download_tags: settings.download_tags.map((t, j) =>
+                    j === netTarget ? { ...t, folder: path } : t,
+                  ),
+                });
+              }
+              setNetTarget(null);
+            }}
+            onClose={() => setNetTarget(null)}
+          />
+        )}
       </section>
 
       <section>
