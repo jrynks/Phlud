@@ -1,0 +1,249 @@
+//! Embedded BitTorrent engine (librqbit): start, monitor, pause, resume,
+//! and remove downloads. Sessions persist to the app config directory, so
+//! downloads resume across restarts and finished torrents keep seeding.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use librqbit::{
+    AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStatsState,
+};
+use serde::Serialize;
+use tauri::State;
+use tokio::sync::Mutex;
+
+use crate::store;
+use crate::AppState;
+
+/// Serializable snapshot of one managed torrent.
+#[derive(Clone, Serialize)]
+pub struct DownloadInfo {
+    pub id: usize,
+    pub info_hash: String,
+    pub name: String,
+    /// "initializing" | "downloading" | "seeding" | "paused" | "error"
+    pub state: String,
+    pub paused: bool,
+    pub finished: bool,
+    /// 0.0 ..= 1.0
+    pub progress: f64,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub download_bps: u64,
+    pub upload_bps: u64,
+    pub eta_seconds: Option<u64>,
+    pub output_folder: String,
+    pub error: Option<String>,
+}
+
+pub struct DownloadManager {
+    session: Mutex<Option<Arc<Session>>>,
+}
+
+impl DownloadManager {
+    pub fn new() -> Self {
+        Self {
+            session: Mutex::new(None),
+        }
+    }
+
+    /// Lazily create (or reuse) the shared librqbit session.
+    pub async fn ensure_session(
+        &self,
+        default_dir: &str,
+        state_dir: &PathBuf,
+    ) -> Result<Arc<Session>, String> {
+        let mut guard = self.session.lock().await;
+        if let Some(session) = guard.clone() {
+            return Ok(session);
+        }
+        std::fs::create_dir_all(default_dir).map_err(|e| e.to_string())?;
+        let opts = SessionOptions {
+            persistence: Some(SessionPersistenceConfig::Json {
+                folder: Some(state_dir.clone()),
+            }),
+            fastresume: true,
+            client_name_and_version: Some("phlud 0.1.0".into()),
+            ..Default::default()
+        };
+        let session = Session::new_with_opts(PathBuf::from(default_dir), opts)
+            .await
+            .map_err(|e| format!("torrent session: {e}"))?;
+        *guard = Some(session.clone());
+        Ok(session)
+    }
+}
+
+fn snapshot(id: usize, mt: &ManagedTorrent) -> DownloadInfo {
+    let stats = mt.stats();
+    let state = match &stats.state {
+        TorrentStatsState::Initializing { paused } => {
+            if *paused {
+                "paused"
+            } else {
+                "initializing"
+            }
+        }
+        TorrentStatsState::Live => {
+            if stats.finished {
+                "seeding"
+            } else {
+                "downloading"
+            }
+        }
+        TorrentStatsState::Paused => "paused",
+        TorrentStatsState::Error => "error",
+    };
+    let (download_bps, upload_bps, eta_seconds) = match &stats.live {
+        Some(live) => {
+            let down = live.download_speed.as_bytes();
+            let up = live.upload_speed.as_bytes();
+            let eta = if stats.finished || down == 0 {
+                None
+            } else {
+                let remaining = stats.total_bytes.saturating_sub(stats.progress_bytes);
+                Some((remaining as f64 / down as f64) as u64)
+            };
+            (down, up, eta)
+        }
+        None => (0, 0, None),
+    };
+    let progress = if stats.total_bytes > 0 {
+        stats.progress_bytes as f64 / stats.total_bytes as f64
+    } else {
+        0.0
+    };
+    DownloadInfo {
+        id,
+        info_hash: mt.info_hash().as_string(),
+        name: mt
+            .name()
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| mt.info_hash().as_string()),
+        state: state.to_string(),
+        paused: matches!(
+            stats.state,
+            TorrentStatsState::Paused | TorrentStatsState::Initializing { paused: true }
+        ),
+        finished: stats.finished,
+        progress,
+        downloaded_bytes: stats.progress_bytes,
+        total_bytes: stats.total_bytes,
+        uploaded_bytes: stats.uploaded_bytes,
+        download_bps,
+        upload_bps,
+        eta_seconds,
+        output_folder: mt.output_folder().display().to_string(),
+        error: stats.error.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tauri commands
+// ---------------------------------------------------------------------------
+
+fn default_download_dir() -> String {
+    dirs::download_dir()
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Downloads"))
+        .display()
+        .to_string()
+}
+
+fn effective_download_dir(state: &State<'_, AppState>) -> String {
+    let configured = state.settings.lock().unwrap().download_dir.clone();
+    if configured.is_empty() {
+        default_download_dir()
+    } else {
+        configured
+    }
+}
+
+fn state_dir() -> PathBuf {
+    store::config_dir()
+        .unwrap_or_else(|| std::env::temp_dir())
+        .join("librqbit")
+}
+
+/// Start downloading a magnet link. Returns the new torrent's snapshot.
+#[tauri::command]
+pub async fn start_download(
+    state: State<'_, AppState>,
+    magnet: String,
+    output_folder: Option<String>,
+) -> Result<DownloadInfo, String> {
+    let dir = effective_download_dir(&state);
+    let session = state.downloads.ensure_session(&dir, &state_dir()).await?;
+    let opts = AddTorrentOptions {
+        output_folder,
+        overwrite: true,
+        ..Default::default()
+    };
+    let response = session
+        .add_torrent(AddTorrent::from_url(&magnet), Some(opts))
+        .await
+        .map_err(|e| format!("could not add torrent: {e}"))?;
+    match response.into_handle() {
+        Some(handle) => {
+            let id = handle.id();
+            Ok(snapshot(id, &handle))
+        }
+        None => Err("torrent is already managed".to_string()),
+    }
+}
+
+/// Snapshot of every managed torrent.
+#[tauri::command]
+pub async fn list_downloads(state: State<'_, AppState>) -> Result<Vec<DownloadInfo>, String> {
+    let dir = effective_download_dir(&state);
+    let session = state.downloads.ensure_session(&dir, &state_dir()).await?;
+    let out = std::cell::RefCell::new(Vec::new());
+    session.with_torrents(|torrents| {
+        for (id, handle) in torrents {
+            out.borrow_mut().push(snapshot(id, handle));
+        }
+    });
+    Ok(out.into_inner())
+}
+
+#[tauri::command]
+pub async fn pause_download(state: State<'_, AppState>, id: usize) -> Result<(), String> {
+    let dir = effective_download_dir(&state);
+    let session = state.downloads.ensure_session(&dir, &state_dir()).await?;
+    let handle = session
+        .get(librqbit::api::TorrentIdOrHash::Id(id))
+        .ok_or_else(|| "unknown torrent".to_string())?;
+    session.pause(&handle).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn resume_download(state: State<'_, AppState>, id: usize) -> Result<(), String> {
+    let dir = effective_download_dir(&state);
+    let session = state.downloads.ensure_session(&dir, &state_dir()).await?;
+    let handle = session
+        .get(librqbit::api::TorrentIdOrHash::Id(id))
+        .ok_or_else(|| "unknown torrent".to_string())?;
+    session.unpause(&handle).await.map_err(|e| e.to_string())
+}
+
+/// Remove a torrent from the session; optionally delete its files.
+#[tauri::command]
+pub async fn remove_download(
+    state: State<'_, AppState>,
+    id: usize,
+    delete_files: bool,
+) -> Result<(), String> {
+    let dir = effective_download_dir(&state);
+    let session = state.downloads.ensure_session(&dir, &state_dir()).await?;
+    session
+        .delete(librqbit::api::TorrentIdOrHash::Id(id), delete_files)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Reveal a path (folder or file) in the system file manager.
+#[tauri::command]
+pub fn reveal_path(path: String) -> Result<(), String> {
+    open::that(&path).map(|_| ()).map_err(|e| e.to_string())
+}

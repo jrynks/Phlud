@@ -5,9 +5,10 @@ import { BROWSE_CARDS, SORT_NAMES } from "./types";
 import ResultsTable from "./components/ResultsTable";
 import FilterPanel, { EMPTY_FILTERS, type Filters } from "./components/FilterPanel";
 import SettingsPage from "./components/SettingsPage";
+import DownloadsView from "./components/DownloadsView";
 import "./App.css";
 
-type View = "search" | "saved" | "settings";
+type View = "search" | "saved" | "downloads" | "settings";
 
 interface ResultsState {
   mode: "search" | "browse";
@@ -374,6 +375,17 @@ export default function App() {
     }
   };
 
+  const onStartDownload = async (t: Torrent) => {
+    try {
+      const magnet = await resolveMagnet(t);
+      await api.startDownload(magnet, null);
+      showToast("Download started");
+      setView("downloads");
+    } catch (e) {
+      showToast(`Download failed: ${e}`);
+    }
+  };
+
   const onOpenPage = (t: Torrent) => {
     if (t.page) api.openUrl(t.page).catch((e) => showToast(String(e)));
   };
@@ -430,6 +442,12 @@ export default function App() {
             onClick={() => setView("saved")}
           >
             Saved{saved.length > 0 ? ` (${saved.length})` : ""}
+          </button>
+          <button
+            className={view === "downloads" ? "nav-btn active" : "nav-btn"}
+            onClick={() => setView("downloads")}
+          >
+            Downloads
           </button>
           <button
             className={view === "settings" ? "nav-btn active" : "nav-btn"}
@@ -564,6 +582,7 @@ export default function App() {
                 onCopyMagnet={onCopyMagnet}
                 onOpenPage={onOpenPage}
                 onSave={onToggleSave}
+                onDownload={onStartDownload}
                 isSaved={(t) => savedIds.has(t.id)}
                 loading={results.loading}
               />
@@ -603,6 +622,7 @@ export default function App() {
               onCopyMagnet={onCopyMagnet}
               onOpenPage={onOpenPage}
               onSave={onToggleSave}
+              onDownload={onStartDownload}
               isSaved={() => true}
             />
           )}
@@ -634,6 +654,12 @@ export default function App() {
               </button>
             </div>
           )}
+        </main>
+      )}
+
+      {view === "downloads" && (
+        <main>
+          <DownloadsView onToast={showToast} />
         </main>
       )}
 

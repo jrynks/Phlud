@@ -5,6 +5,7 @@
 // magnet resolver. No paywall, no account, no trial, no daily limits.
 
 pub mod client;
+pub mod downloads;
 pub mod models;
 pub mod protocol;
 pub mod store;
@@ -21,6 +22,7 @@ pub struct AppState {
     pub http: HttpClient,
     pub settings: Mutex<Settings>,
     pub saved: Mutex<Vec<Torrent>>,
+    pub downloads: downloads::DownloadManager,
 }
 
 /// Result of one search/browse request.
@@ -242,10 +244,12 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             http,
             settings: Mutex::new(settings),
             saved: Mutex::new(saved),
+            downloads: downloads::DownloadManager::new(),
         })
         .invoke_handler(tauri::generate_handler![
             new_session,
@@ -262,6 +266,12 @@ pub fn run() {
             remove_saved,
             add_recent,
             clear_recent,
+            downloads::start_download,
+            downloads::list_downloads,
+            downloads::pause_download,
+            downloads::resume_download,
+            downloads::remove_download,
+            downloads::reveal_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

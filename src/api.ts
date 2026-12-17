@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { SearchReply, Settings, Torrent } from "./types";
+import type { DownloadInfo, SearchReply, Settings, Torrent } from "./types";
 
 export const api = {
   newSession: () => invoke<string>("new_session"),
@@ -33,4 +33,18 @@ export const api = {
   addRecent: (query: string) => invoke<string[]>("add_recent", { query }),
 
   clearRecent: () => invoke<string[]>("clear_recent"),
+
+  startDownload: (magnet: string, outputFolder?: string | null) =>
+    invoke<DownloadInfo>("start_download", { magnet, outputFolder: outputFolder ?? null }),
+
+  listDownloads: () => invoke<DownloadInfo[]>("list_downloads"),
+
+  pauseDownload: (id: number) => invoke<void>("pause_download", { id }),
+
+  resumeDownload: (id: number) => invoke<void>("resume_download", { id }),
+
+  removeDownload: (id: number, deleteFiles: boolean) =>
+    invoke<void>("remove_download", { id, deleteFiles }),
+
+  revealPath: (path: string) => invoke<void>("reveal_path", { path }),
 };

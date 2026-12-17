@@ -1,3 +1,4 @@
+import { open } from "@tauri-apps/plugin-dialog";
 import type { Settings } from "../types";
 import { SORT_NAMES } from "../types";
 
@@ -110,6 +111,35 @@ export default function SettingsPage({ settings, onChange }: Props) {
             })}
           </div>
         )}
+      </section>
+
+      <section>
+        <h3>Downloads</h3>
+        <p className="section-note">
+          Where downloaded torrents are saved. Leave empty to use your system
+          Downloads folder.
+        </p>
+        <label>
+          Save downloads to
+          <div className="folder-row">
+            <input
+              type="text"
+              value={settings.download_dir}
+              placeholder="System Downloads folder"
+              onChange={(e) => set({ download_dir: e.target.value })}
+            />
+            <button
+              type="button"
+              className="btn"
+              onClick={async () => {
+                const dir = await open({ directory: true, title: "Choose download folder" });
+                if (typeof dir === "string") set({ download_dir: dir });
+              }}
+            >
+              Choose…
+            </button>
+          </div>
+        </label>
       </section>
 
       <section>

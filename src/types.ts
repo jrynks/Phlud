@@ -24,6 +24,25 @@ export interface Settings {
   recent: string[];
   known_sites: string[];
   disabled_sites: string[];
+  download_dir: string; // empty = system Downloads folder
+}
+
+export interface DownloadInfo {
+  id: number;
+  info_hash: string;
+  name: string;
+  state: "initializing" | "downloading" | "seeding" | "paused" | "error";
+  paused: boolean;
+  finished: boolean;
+  progress: number; // 0.0 ..= 1.0
+  downloaded_bytes: number;
+  total_bytes: number;
+  uploaded_bytes: number;
+  download_bps: number;
+  upload_bps: number;
+  eta_seconds: number | null;
+  output_folder: string;
+  error: string | null;
 }
 
 export interface SearchReply {

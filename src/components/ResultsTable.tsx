@@ -7,6 +7,7 @@ export interface RowActions {
   onOpenPage: (t: Torrent) => void;
   onSave: (t: Torrent) => void;
   isSaved: (t: Torrent) => boolean;
+  onDownload?: (t: Torrent) => void;
 }
 
 interface Props extends RowActions {
@@ -36,6 +37,7 @@ export default function ResultsTable({
   onCopyMagnet,
   onOpenPage,
   onSave,
+  onDownload,
   isSaved,
   loading,
 }: Props) {
@@ -82,6 +84,15 @@ export default function ResultsTable({
               <td>{t.site}</td>
               <td>{t.kind}</td>
               <td className="actions-cell">
+                {onDownload && (
+                  <button
+                    className="icon-btn"
+                    title="Download torrent"
+                    onClick={() => onDownload(t)}
+                  >
+                    ⬇
+                  </button>
+                )}
                 <button
                   className="icon-btn"
                   title="Open magnet link"

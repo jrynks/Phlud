@@ -870,3 +870,111 @@ main h2 {
   z-index: 50;
   font-size: 13px;
 }
+/* ---- Downloads view ------------------------------------------------------ */
+.downloads-view h2 {
+  margin: 0 0 14px;
+}
+
+.dl-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dl-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dl-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.dl-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dl-state {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.dl-state.state-downloading {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.dl-state.state-seeding {
+  color: #3fa35f;
+  border-color: rgba(63, 163, 95, 0.45);
+  background: rgba(63, 163, 95, 0.1);
+}
+
+.dl-state.state-error {
+  color: #d33;
+  border-color: rgba(221, 68, 68, 0.45);
+  background: rgba(221, 68, 68, 0.1);
+}
+
+.dl-progress {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.dl-progress > div {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.6s ease;
+}
+
+.dl-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.dl-error {
+  font-size: 12px;
+  color: #d33;
+}
+
+.dl-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ---- Settings: download folder picker row -------------------------------- */
+.folder-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.folder-row input {
+  flex: 1;
+}
