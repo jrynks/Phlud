@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
-import type { Settings, SortOrder, Torrent } from "./types";
+import type { DownloadTag, Settings, SortOrder, Torrent } from "./types";
 import { BROWSE_CARDS, SORT_NAMES } from "./types";
 import ResultsTable from "./components/ResultsTable";
 import FilterPanel, { EMPTY_FILTERS, type Filters } from "./components/FilterPanel";
 import SettingsPage from "./components/SettingsPage";
 import DownloadsView from "./components/DownloadsView";
+import DownloadDialog from "./components/DownloadDialog";
 import "./App.css";
 
 type View = "search" | "saved" | "downloads" | "settings";
@@ -69,6 +70,9 @@ export default function App() {
   const [saved, setSaved] = useState<Torrent[]>([]);
   const [online, setOnline] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
+  const [downloadTarget, setDownloadTarget] = useState<{ torrent: Torrent; magnet: string } | null>(
+    null,
+  );
   const searchInputRef = useRef<HTMLInputElement>(null);
   const toastTimer = useRef<number | undefined>(undefined);
   const suggTimer = useRef<number | undefined>(undefined);
@@ -356,38 +360,24 @@ export default function App() {
     return api.fetchMagnet(t.page, t.site);
   };
 
-  const onOpenMagnet = async (t: Torrent) => {
-    try {
-      const magnet = await resolveMagnet(t);
-      await api.openUrl(magnet);
-    } catch (e) {
-      showToast(`Could not open magnet: ${e}`);
-    }
-  };
-
-  const onCopyMagnet = async (t: Torrent) => {
-    try {
-      const magnet = await resolveMagnet(t);
-      await api.copyText(magnet);
-      showToast("Magnet link copied");
-    } catch (e) {
-      showToast(`Could not copy magnet: ${e}`);
-    }
-  };
-
   const onStartDownload = async (t: Torrent) => {
     try {
       const magnet = await resolveMagnet(t);
-      await api.startDownload(magnet, null);
-      showToast("Download started");
-      setView("downloads");
+      setDownloadTarget({ torrent: t, magnet });
     } catch (e) {
-      showToast(`Download failed: ${e}`);
+      showToast(`Could not resolve magnet: ${e}`);
     }
   };
 
-  const onOpenPage = (t: Torrent) => {
-    if (t.page) api.openUrl(t.page).catch((e) => showToast(String(e)));
+  const onCreateDownloadTag = (tag: DownloadTag) => {
+    if (!settings) return;
+    updateSettings({
+      ...settings,
+      download_tags: [
+        ...settings.download_tags.filter((t) => t.name !== tag.name),
+        tag,
+      ],
+    });
   };
 
   const onToggleSave = async (t: Torrent) => {
@@ -578,9 +568,6 @@ export default function App() {
                 sort={sort}
                 sortAsc={sortAsc}
                 onSort={onColumnSort}
-                onOpenMagnet={onOpenMagnet}
-                onCopyMagnet={onCopyMagnet}
-                onOpenPage={onOpenPage}
                 onSave={onToggleSave}
                 onDownload={onStartDownload}
                 isSaved={(t) => savedIds.has(t.id)}
@@ -618,9 +605,6 @@ export default function App() {
               sort={sort}
               sortAsc={sortAsc}
               onSort={onColumnSort}
-              onOpenMagnet={onOpenMagnet}
-              onCopyMagnet={onCopyMagnet}
-              onOpenPage={onOpenPage}
               onSave={onToggleSave}
               onDownload={onStartDownload}
               isSaved={() => true}
@@ -667,6 +651,22 @@ export default function App() {
         <main>
           <SettingsPage settings={settings} onChange={updateSettings} />
         </main>
+      )}
+
+      {downloadTarget && settings && (
+        <DownloadDialog
+          torrent={downloadTarget.torrent}
+          magnet={downloadTarget.magnet}
+          defaultDir={settings.download_dir}
+          tags={settings.download_tags}
+          onCreateTag={onCreateDownloadTag}
+          onToast={showToast}
+          onStarted={() => {
+            setDownloadTarget(null);
+            setView("downloads");
+          }}
+          onClose={() => setDownloadTarget(null)}
+        />
       )}
 
       {toast && <div className="toast">{toast}</div>}

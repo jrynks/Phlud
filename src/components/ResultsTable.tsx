@@ -2,9 +2,6 @@ import type { SortOrder, Torrent } from "../types";
 import { formatAge, formatBytes, formatCount } from "../format";
 
 export interface RowActions {
-  onOpenMagnet: (t: Torrent) => void;
-  onCopyMagnet: (t: Torrent) => void;
-  onOpenPage: (t: Torrent) => void;
   onSave: (t: Torrent) => void;
   isSaved: (t: Torrent) => boolean;
   onDownload?: (t: Torrent) => void;
@@ -33,9 +30,6 @@ export default function ResultsTable({
   sort,
   sortAsc,
   onSort,
-  onOpenMagnet,
-  onCopyMagnet,
-  onOpenPage,
   onSave,
   onDownload,
   isSaved,
@@ -93,27 +87,6 @@ export default function ResultsTable({
                     ⬇
                   </button>
                 )}
-                <button
-                  className="icon-btn"
-                  title="Open magnet link"
-                  onClick={() => onOpenMagnet(t)}
-                >
-                  🧲
-                </button>
-                <button
-                  className="icon-btn"
-                  title="Copy magnet link"
-                  onClick={() => onCopyMagnet(t)}
-                >
-                  📋
-                </button>
-                <button
-                  className="icon-btn"
-                  title="Open source page"
-                  onClick={() => onOpenPage(t)}
-                >
-                  🌐
-                </button>
                 <button
                   className={`icon-btn ${isSaved(t) ? "saved" : ""}`}
                   title={isSaved(t) ? "Remove from saved" : "Save torrent"}

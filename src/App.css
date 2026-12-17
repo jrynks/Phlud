@@ -978,3 +978,112 @@ main h2 {
 .folder-row input {
   flex: 1;
 }
+
+/* ---- Download dialog (modal) ---------------------------------------------- */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(10, 11, 13, 0.45);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+
+.modal-card {
+  width: min(440px, calc(100vw - 32px));
+  max-height: calc(100vh - 64px);
+  overflow-y: auto;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  padding: 20px;
+  box-shadow: var(--dropdown-shadow);
+}
+
+.modal-card h3 {
+  margin: 0 0 6px;
+}
+
+.modal-subtitle {
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.tag-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tag-choice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  cursor: pointer;
+}
+
+.tag-choice:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.tag-choice-name {
+  font-weight: 600;
+}
+
+.tag-choice-folder {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.tag-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* ---- Settings: tag rows ---------------------------------------------------- */
+.subsection-title {
+  margin-top: 20px;
+}
+
+.tag-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.tag-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.tag-row input:nth-child(1) {
+  flex: 0 0 30%;
+}
+
+.tag-row input:nth-child(2) {
+  flex: 1;
+}

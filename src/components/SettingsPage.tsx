@@ -140,6 +140,81 @@ export default function SettingsPage({ settings, onChange }: Props) {
             </button>
           </div>
         </label>
+
+        <h3 className="subsection-title">Download tags</h3>
+        <p className="section-note">
+          Tags are named destinations. When you download a torrent, pick a tag
+          and the files land in that tag's folder.
+        </p>
+        <div className="tag-rows">
+          {settings.download_tags.map((tag, i) => (
+            <div className="tag-row" key={i}>
+              <input
+                type="text"
+                value={tag.name}
+                placeholder="Tag name"
+                onChange={(e) =>
+                  set({
+                    download_tags: settings.download_tags.map((t, j) =>
+                      j === i ? { ...t, name: e.target.value } : t,
+                    ),
+                  })
+                }
+              />
+              <input
+                type="text"
+                value={tag.folder}
+                placeholder="Empty = default folder"
+                onChange={(e) =>
+                  set({
+                    download_tags: settings.download_tags.map((t, j) =>
+                      j === i ? { ...t, folder: e.target.value } : t,
+                    ),
+                  })
+                }
+              />
+              <button
+                type="button"
+                className="btn"
+                onClick={async () => {
+                  const dir = await open({
+                    directory: true,
+                    title: `Choose folder for “${tag.name || "tag"}”`,
+                  });
+                  if (typeof dir === "string") {
+                    set({
+                      download_tags: settings.download_tags.map((t, j) =>
+                        j === i ? { ...t, folder: dir } : t,
+                      ),
+                    });
+                  }
+                }}
+              >
+                Choose…
+              </button>
+              <button
+                type="button"
+                className="btn danger"
+                onClick={() =>
+                  set({
+                    download_tags: settings.download_tags.filter((_, j) => j !== i),
+                  })
+                }
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="btn"
+          onClick={() =>
+            set({ download_tags: [...settings.download_tags, { name: "", folder: "" }] })
+          }
+        >
+          ＋ Add tag
+        </button>
       </section>
 
       <section>

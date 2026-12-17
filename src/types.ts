@@ -13,6 +13,11 @@ export interface Torrent {
   id: string;
 }
 
+export interface DownloadTag {
+  name: string;
+  folder: string; // empty = default download dir
+}
+
 export interface Settings {
   token: string;
   theme: "system" | "light" | "dark";
@@ -25,6 +30,7 @@ export interface Settings {
   known_sites: string[];
   disabled_sites: string[];
   download_dir: string; // empty = system Downloads folder
+  download_tags: DownloadTag[];
 }
 
 export interface DownloadInfo {

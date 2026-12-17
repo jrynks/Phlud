@@ -24,6 +24,14 @@ pub struct Torrent {
     pub id: String,
 }
 
+/// A named download destination. Downloads made with this tag land in `folder`
+/// (empty = the default download directory).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DownloadTag {
+    pub name: String,
+    pub folder: String,
+}
+
 /// User settings, persisted as JSON in the app config directory.
 ///
 /// Note: the original app's paywall/account/license/trial keys are intentionally
@@ -53,6 +61,8 @@ pub struct Settings {
     pub disabled_sites: Vec<String>,
     /// Where downloads are saved. Empty = system Downloads folder.
     pub download_dir: String,
+    /// Named download destinations; picking a tag files the download under it.
+    pub download_tags: Vec<DownloadTag>,
 }
 
 impl Default for Settings {
@@ -69,6 +79,7 @@ impl Default for Settings {
             known_sites: Vec::new(),
             disabled_sites: Vec::new(),
             download_dir: String::new(),
+            download_tags: Vec::new(),
         }
     }
 }
