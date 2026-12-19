@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import type { NetworkFolder } from "../types";
+import { CloseIcon, FolderIcon, GlobeIcon, SpinnerIcon } from "./Icons";
 
 interface Props {
   title: string;
@@ -56,12 +57,28 @@ export default function NetworkFolderModal({ title, onPick, onClose }: Props) {
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div className="modal-card" role="dialog" aria-label="Network folders">
-        <h3>Network folders</h3>
-        <p className="modal-subtitle" title={title}>
-          {title}
-        </p>
+        <div className="modal-header">
+          <div className="modal-title-group">
+            <span className="modal-icon">
+              <GlobeIcon size={17} />
+            </span>
+            <div>
+              <h3>Network Folders</h3>
+              <p className="modal-subtitle" title={title}>
+                {title}
+              </p>
+            </div>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
+            <CloseIcon size={16} />
+          </button>
+        </div>
+
         {folders === null ? (
-          <p className="section-note">Scanning the network…</p>
+          <div className="scanning-row">
+            <SpinnerIcon size={15} />
+            <span>Scanning local network…</span>
+          </div>
         ) : folders.length === 0 ? (
           <p className="section-note">
             No network shares detected. Connect a server below, or type a path
@@ -71,17 +88,27 @@ export default function NetworkFolderModal({ title, onPick, onClose }: Props) {
           <div className="tag-choices">
             {folders.map((f) => (
               <button
+                type="button"
                 key={f.path}
                 className="tag-choice"
                 disabled={connecting !== null}
-                onClick={() =>
-                  f.kind === "smb" ? connect(f.path) : onPick(f.path)
-                }
+                onClick={() => (f.kind === "smb" ? connect(f.path) : onPick(f.path))}
               >
-                <span className="tag-choice-name">
-                  {connecting === f.path ? "Connecting…" : f.label}
+                <span className="tag-choice-icon">
+                  {connecting === f.path ? (
+                    <SpinnerIcon size={15} />
+                  ) : f.kind === "smb" ? (
+                    <GlobeIcon size={15} />
+                  ) : (
+                    <FolderIcon size={15} />
+                  )}
                 </span>
-                <span className="tag-choice-folder">{f.path}</span>
+                <span className="tag-choice-body">
+                  <span className="tag-choice-name">
+                    {connecting === f.path ? "Connecting…" : f.label}
+                  </span>
+                  <span className="tag-choice-folder">{f.path}</span>
+                </span>
               </button>
             ))}
           </div>
@@ -98,6 +125,7 @@ export default function NetworkFolderModal({ title, onPick, onClose }: Props) {
             }
           />
           <button
+            type="button"
             className="btn"
             disabled={!manual.trim() || connecting !== null}
             onClick={() => connect(manual.trim(), showCreds)}
@@ -129,11 +157,12 @@ export default function NetworkFolderModal({ title, onPick, onClose }: Props) {
               }
             />
             <button
+              type="button"
               className="btn primary"
               disabled={!manual.trim() || !user.trim() || connecting !== null}
               onClick={() => connect(manual.trim(), true)}
             >
-              Connect with credentials
+              Sign in
             </button>
           </div>
         )}
@@ -141,7 +170,7 @@ export default function NetworkFolderModal({ title, onPick, onClose }: Props) {
         {error && <p className="dl-error">{error}</p>}
 
         <div className="modal-actions">
-          <button className="btn" onClick={onClose}>
+          <button type="button" className="btn subtle" onClick={onClose}>
             Close
           </button>
         </div>

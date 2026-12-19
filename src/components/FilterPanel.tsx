@@ -1,3 +1,5 @@
+import { FilterIcon } from "./Icons";
+
 export interface Filters {
   site: string;
   kind: string;
@@ -23,12 +25,23 @@ interface Props {
 
 export default function FilterPanel({ filters, onChange, sites, kinds }: Props) {
   const set = (patch: Partial<Filters>) => onChange({ ...filters, ...patch });
+  const hasFilters =
+    filters.site !== "" ||
+    filters.kind !== "" ||
+    filters.verifiedOnly ||
+    filters.words.trim() !== "" ||
+    filters.adult;
+
   return (
     <div className="filter-panel">
-      <label>
-        Site
+      <div className="filter-lead" title="Filter results">
+        <FilterIcon size={14} />
+      </div>
+
+      <label className="filter-field">
+        <span>Port</span>
         <select value={filters.site} onChange={(e) => set({ site: e.target.value })}>
-          <option value="">All sites</option>
+          <option value="">All ports</option>
           {sites.map((s) => (
             <option key={s} value={s}>
               {s}
@@ -36,8 +49,9 @@ export default function FilterPanel({ filters, onChange, sites, kinds }: Props) 
           ))}
         </select>
       </label>
-      <label>
-        Type
+
+      <label className="filter-field">
+        <span>Type</span>
         <select value={filters.kind} onChange={(e) => set({ kind: e.target.value })}>
           <option value="">All types</option>
           {kinds.map((k) => (
@@ -47,34 +61,45 @@ export default function FilterPanel({ filters, onChange, sites, kinds }: Props) 
           ))}
         </select>
       </label>
-      <label>
-        Words
+
+      <label className="filter-field filter-words">
+        <span>Contains</span>
         <input
           type="text"
-          placeholder="all words must match"
+          placeholder="Filter words…"
           value={filters.words}
           onChange={(e) => set({ words: e.target.value })}
         />
       </label>
-      <label className="checkbox-label">
-        <input
-          type="checkbox"
-          checked={filters.verifiedOnly}
-          onChange={(e) => set({ verifiedOnly: e.target.checked })}
-        />
-        Verified only
-      </label>
-      <label className="checkbox-label">
-        <input
-          type="checkbox"
-          checked={filters.adult}
-          onChange={(e) => set({ adult: e.target.checked })}
-        />
-        Adult
-      </label>
-      <button className="btn subtle" onClick={() => onChange(EMPTY_FILTERS)}>
-        Reset
-      </button>
+
+      <div className="filter-toggles">
+        <button
+          type="button"
+          className={`filter-pill ${filters.verifiedOnly ? "active" : ""}`}
+          onClick={() => set({ verifiedOnly: !filters.verifiedOnly })}
+          aria-pressed={filters.verifiedOnly}
+        >
+          Verified
+        </button>
+        <button
+          type="button"
+          className={`filter-pill ${filters.adult ? "active" : ""}`}
+          onClick={() => set({ adult: !filters.adult })}
+          aria-pressed={filters.adult}
+        >
+          18+
+        </button>
+      </div>
+
+      {hasFilters && (
+        <button
+          type="button"
+          className="btn subtle filter-reset"
+          onClick={() => onChange(EMPTY_FILTERS)}
+        >
+          Reset
+        </button>
+      )}
     </div>
   );
 }

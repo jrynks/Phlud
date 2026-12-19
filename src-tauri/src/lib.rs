@@ -1,4 +1,4 @@
-// Phlud — an open, unlimited, account-free torrent search app.
+// Tortuga — an open, unlimited, account-free torrent search & download app.
 //
 // Backend reverse-engineered from the original Qt/C++ app with REA (Ghidra):
 // wire protocol, token bootstrap, result parsing, suggestions, and the
@@ -10,7 +10,7 @@ pub mod models;
 pub mod protocol;
 pub mod store;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tauri::State;
 
@@ -22,7 +22,7 @@ pub struct AppState {
     pub http: HttpClient,
     pub settings: Mutex<Settings>,
     pub saved: Mutex<Vec<Torrent>>,
-    pub downloads: downloads::DownloadManager,
+    pub downloads: Arc<downloads::DownloadManager>,
 }
 
 /// Result of one search/browse request.
@@ -242,14 +242,28 @@ pub fn run() {
     let http = HttpClient::new();
     http.set_token(&settings.token);
 
+    let downloads_mgr = Arc::new(downloads::DownloadManager::new());
+    let warmup_mgr = Arc::clone(&downloads_mgr);
+    let warmup_dir = downloads::effective_download_dir_from(&settings.download_dir);
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .setup(move |_app| {
+            // Warm up librqbit (DHT + persisted downloads) in the background so
+            // magnet resolution is ready as soon as the user clicks download.
+            tauri::async_runtime::spawn(async move {
+                let _ = warmup_mgr
+                    .ensure_session(&warmup_dir, &downloads::state_dir())
+                    .await;
+            });
+            Ok(())
+        })
         .manage(AppState {
             http,
             settings: Mutex::new(settings),
             saved: Mutex::new(saved),
-            downloads: downloads::DownloadManager::new(),
+            downloads: downloads_mgr,
         })
         .invoke_handler(tauri::generate_handler![
             new_session,

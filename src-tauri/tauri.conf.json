@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Phlud",
+  "productName": "Tortuga",
   "version": "0.1.0",
-  "identifier": "dev.phlud",
+  "identifier": "dev.tortuga",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -12,9 +12,11 @@
   "app": {
     "windows": [
       {
-        "title": "Phlud",
-        "width": 800,
-        "height": 600
+        "title": "Tortuga",
+        "width": 1180,
+        "height": 760,
+        "minWidth": 820,
+        "minHeight": 540
       }
     ],
     "security": {

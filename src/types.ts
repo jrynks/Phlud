@@ -44,7 +44,7 @@ export interface DownloadInfo {
   id: number;
   info_hash: string;
   name: string;
-  state: "initializing" | "downloading" | "seeding" | "paused" | "error";
+  state: "resolving" | "initializing" | "downloading" | "seeding" | "paused" | "error";
   paused: boolean;
   finished: boolean;
   progress: number; // 0.0 ..= 1.0
@@ -73,17 +73,19 @@ export const SORT_NAMES = [
   "Smallest",
 ] as const;
 
+export type BrowseCardIcon = "flame" | "trend" | "calendar" | "clock";
+
 export interface BrowseCard {
   topList: 0 | 1 | 2;
   title: string;
   subtitle: string;
   sort: SortOrder;
-  icon: string;
+  icon: BrowseCardIcon;
 }
 
 export const BROWSE_CARDS: BrowseCard[] = [
-  { topList: 0, title: "Today", subtitle: "The most seeded today", sort: 0, icon: "🔥" },
-  { topList: 1, title: "This week", subtitle: "The most seeded this week", sort: 0, icon: "📈" },
-  { topList: 2, title: "This month", subtitle: "The most seeded this month", sort: 0, icon: "📅" },
-  { topList: 0, title: "Newest", subtitle: "The newest of the last 24 hours", sort: 2, icon: "🕐" },
+  { topList: 0, title: "Today", subtitle: "Most seeded today", sort: 0, icon: "flame" },
+  { topList: 1, title: "This Week", subtitle: "Most seeded this week", sort: 0, icon: "trend" },
+  { topList: 2, title: "This Month", subtitle: "Most seeded this month", sort: 0, icon: "calendar" },
+  { topList: 0, title: "Newest", subtitle: "Fresh arrivals in 24h", sort: 2, icon: "clock" },
 ];

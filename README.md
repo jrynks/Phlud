@@ -1,6 +1,6 @@
-# Phlud
+# Tortuga
 
-**Phlud** is a free, open-source, cross-platform torrent search app for
+**Tortuga** is a free, open-source, cross-platform torrent search & download app for
 Windows, macOS, and Linux. Its wire protocol was recovered by reverse-engineering
 the original compiled app with [REA](https://github.com/morluto/rea) (Ghidra) and
 rebuilding it from scratch — with **no paywall, no account, and no limits**:
@@ -25,7 +25,7 @@ Built with [Tauri v2](https://tauri.app) (Rust backend) and React + TypeScript.
 - ⌨️ Keyboard shortcuts (`/` focuses search, `Esc` dismisses, arrow keys navigate
   suggestions)
 - 🆓 **No account, no trial, no daily limits** — the original app's Free/Pro
-  tiers, license service, and checkout are intentionally not part of Phlud
+  tiers, license service, and checkout are intentionally not part of Tortuga
 
 ## How it works
 
@@ -44,7 +44,7 @@ All protocol details were recovered by decompiling the original app (v3.0.0)
 with REA/Ghidra.
 
 Settings and saved torrents live as plain JSON in your system config directory
-(`dev.phlud/`). No telemetry, no sign-in.
+(`dev.tortuga/`). No telemetry, no sign-in.
 
 ## Building
 

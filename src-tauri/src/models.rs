@@ -35,7 +35,7 @@ pub struct DownloadTag {
 /// User settings, persisted as JSON in the app config directory.
 ///
 /// Note: the original app's paywall/account/license/trial keys are intentionally
-/// absent — Phlud is fully open, unlimited, and account-free.
+/// absent — Tortuga is fully open, unlimited, and account-free.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {

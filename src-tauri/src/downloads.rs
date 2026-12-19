@@ -3,10 +3,11 @@
 //! downloads resume across restarts and finished torrents keep seeding.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use librqbit::{
-    AddTorrent, AddTorrentOptions, ManagedTorrent, Session, SessionOptions,
+    AddTorrent, AddTorrentOptions, Magnet, ManagedTorrent, Session, SessionOptions,
     SessionPersistenceConfig, TorrentStatsState,
 };
 use serde::Serialize;
@@ -16,13 +17,17 @@ use tokio::sync::Mutex;
 use crate::store;
 use crate::AppState;
 
+/// Synthetic IDs for magnets still resolving metadata (kept separate from
+/// librqbit's sequential 0, 1, 2… IDs and well within JS safe integer range).
+const PENDING_ID_BASE: usize = 1_000_000;
+
 /// Serializable snapshot of one managed torrent.
 #[derive(Clone, Serialize)]
 pub struct DownloadInfo {
     pub id: usize,
     pub info_hash: String,
     pub name: String,
-    /// "initializing" | "downloading" | "seeding" | "paused" | "error"
+    /// "resolving" | "initializing" | "downloading" | "seeding" | "paused" | "error"
     pub state: String,
     pub paused: bool,
     pub finished: bool,
@@ -38,14 +43,76 @@ pub struct DownloadInfo {
     pub error: Option<String>,
 }
 
+struct PendingDownload {
+    id: usize,
+    info_hash: String,
+    name: String,
+    output_folder: String,
+    error: Option<String>,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+fn pending_snapshot(p: &PendingDownload) -> DownloadInfo {
+    DownloadInfo {
+        id: p.id,
+        info_hash: p.info_hash.clone(),
+        name: p.name.clone(),
+        state: if p.error.is_some() {
+            "error".to_string()
+        } else {
+            "resolving".to_string()
+        },
+        paused: false,
+        finished: false,
+        progress: 0.0,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        uploaded_bytes: 0,
+        download_bps: 0,
+        upload_bps: 0,
+        eta_seconds: None,
+        output_folder: p.output_folder.clone(),
+        error: p.error.clone(),
+    }
+}
+
+/// Fail fast if the chosen output folder points into an unmounted tortuga share
+/// or cannot be created/accessed.
+fn validate_output_folder(output_folder: Option<&str>) -> Result<(), String> {
+    let Some(folder) = output_folder else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(idx) = folder.find("/tortuga-shares/") {
+            let after = &folder[idx + "/tortuga-shares/".len()..];
+            if let Some(share_dir) = after.split('/').next().filter(|s| !s.is_empty()) {
+                let mount_point = format!("{}/tortuga-shares/{share_dir}", &folder[..idx]);
+                if !is_mounted(&mount_point) {
+                    return Err(format!(
+                        "Network share is not mounted ({mount_point}) — reconnect it in Settings → Downloads"
+                    ));
+                }
+            }
+        }
+    }
+    std::fs::create_dir_all(folder)
+        .map_err(|e| format!("cannot access download folder {folder}: {e}"))?;
+    Ok(())
+}
+
 pub struct DownloadManager {
     session: Mutex<Option<Arc<Session>>>,
+    pending: std::sync::Mutex<Vec<PendingDownload>>,
+    next_pending_id: AtomicUsize,
 }
 
 impl DownloadManager {
     pub fn new() -> Self {
         Self {
             session: Mutex::new(None),
+            pending: std::sync::Mutex::new(Vec::new()),
+            next_pending_id: AtomicUsize::new(PENDING_ID_BASE),
         }
     }
 
@@ -65,7 +132,7 @@ impl DownloadManager {
                 folder: Some(state_dir.clone()),
             }),
             fastresume: true,
-            client_name_and_version: Some("phlud 0.1.0".into()),
+            client_name_and_version: Some("tortuga 0.1.0".into()),
             ..Default::default()
         };
         let session = Session::new_with_opts(PathBuf::from(default_dir), opts)
@@ -73,6 +140,170 @@ impl DownloadManager {
             .map_err(|e| format!("torrent session: {e}"))?;
         *guard = Some(session.clone());
         Ok(session)
+    }
+
+    /// Queue a magnet download without blocking on peer/DHT metadata resolution.
+    /// Returns immediately with a "resolving" snapshot (or the existing snapshot
+    /// if this torrent is already pending or managed).
+    pub async fn start_download(
+        self: &Arc<Self>,
+        default_dir: String,
+        state_dir: PathBuf,
+        magnet: String,
+        output_folder: Option<String>,
+        name: Option<String>,
+    ) -> Result<DownloadInfo, String> {
+        let output_folder = output_folder
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        validate_output_folder(output_folder.as_deref())?;
+
+        let parsed = Magnet::parse(&magnet).map_err(|e| format!("invalid magnet link: {e}"))?;
+        let id20 = parsed
+            .as_id20()
+            .ok_or_else(|| "magnet link is missing a BitTorrent v1 info hash".to_string())?;
+        let info_hash = id20.as_string();
+        let display_name = name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(parsed.name)
+            .unwrap_or_else(|| info_hash.clone());
+        let effective_folder = output_folder.clone().unwrap_or_else(|| default_dir.clone());
+
+        // If the session is already live and manages this torrent, return it right away.
+        if let Some(session) = self.session.lock().await.clone() {
+            if let Some(existing) = session.get(librqbit::api::TorrentIdOrHash::Hash(id20)) {
+                return Ok(snapshot(existing.id(), &existing));
+            }
+        }
+
+        // Deduplicate rapid clicks; replace any prior failed entry so retries work cleanly.
+        let (pending_id, info) = {
+            let mut pending = self.pending.lock().unwrap();
+            if let Some(existing) = pending
+                .iter()
+                .find(|p| p.info_hash == info_hash && p.error.is_none())
+            {
+                return Ok(pending_snapshot(existing));
+            }
+            pending.retain(|p| p.info_hash != info_hash);
+
+            let pending_id = self.next_pending_id.fetch_add(1, Ordering::Relaxed);
+            let entry = PendingDownload {
+                id: pending_id,
+                info_hash: info_hash.clone(),
+                name: display_name,
+                output_folder: effective_folder,
+                error: None,
+                abort: None,
+            };
+            let info = pending_snapshot(&entry);
+            pending.push(entry);
+            (pending_id, info)
+        };
+
+        // Resolve magnet metadata & add to librqbit in the background so the UI
+        // responds immediately even when peers/DHT are slow or unreachable.
+        let mgr = Arc::clone(self);
+        let join = tokio::spawn(async move {
+            let result: Result<(), String> = async {
+                let session = mgr.ensure_session(&default_dir, &state_dir).await?;
+                if session
+                    .get(librqbit::api::TorrentIdOrHash::Hash(id20))
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                let opts = AddTorrentOptions {
+                    output_folder,
+                    overwrite: true,
+                    ..Default::default()
+                };
+                session
+                    .add_torrent(AddTorrent::from_url(&magnet), Some(opts))
+                    .await
+                    .map_err(|e| format!("could not add torrent: {e}"))?;
+                Ok(())
+            }
+            .await;
+
+            let mut pending = mgr.pending.lock().unwrap();
+            match result {
+                Ok(()) => {
+                    pending.retain(|p| p.id != pending_id);
+                }
+                Err(err) => {
+                    if let Some(p) = pending.iter_mut().find(|p| p.id == pending_id) {
+                        p.error = Some(err);
+                        p.abort = None;
+                    }
+                }
+            }
+        });
+
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if let Some(p) = pending.iter_mut().find(|p| p.id == pending_id) {
+                p.abort = Some(join.abort_handle());
+            } else {
+                join.abort();
+            }
+        }
+
+        Ok(info)
+    }
+
+    pub async fn list_downloads(
+        &self,
+        default_dir: &str,
+        state_dir: &PathBuf,
+    ) -> Result<Vec<DownloadInfo>, String> {
+        let session = self.ensure_session(default_dir, state_dir).await?;
+        let (mut out, live_hashes) = session.with_torrents(|torrents| {
+            let mut out = Vec::new();
+            let mut live_hashes = std::collections::HashSet::new();
+            for (id, handle) in torrents {
+                let info = snapshot(id, handle);
+                live_hashes.insert(info.info_hash.clone());
+                out.push(info);
+            }
+            (out, live_hashes)
+        });
+        let pending = self.pending.lock().unwrap();
+        for p in pending.iter() {
+            if !live_hashes.contains(&p.info_hash) {
+                out.push(pending_snapshot(p));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn remove_download(
+        &self,
+        default_dir: &str,
+        state_dir: &PathBuf,
+        id: usize,
+        delete_files: bool,
+    ) -> Result<(), String> {
+        let removed_pending = {
+            let mut pending = self.pending.lock().unwrap();
+            if let Some(pos) = pending.iter().position(|p| p.id == id) {
+                Some(pending.remove(pos))
+            } else {
+                None
+            }
+        };
+        if let Some(p) = removed_pending {
+            if let Some(abort) = p.abort {
+                abort.abort();
+            }
+            return Ok(());
+        }
+        let session = self.ensure_session(default_dir, state_dir).await?;
+        session
+            .delete(librqbit::api::TorrentIdOrHash::Id(id), delete_files)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -151,60 +382,46 @@ fn default_download_dir() -> String {
         .to_string()
 }
 
-fn effective_download_dir(state: &State<'_, AppState>) -> String {
-    let configured = state.settings.lock().unwrap().download_dir.clone();
+pub fn effective_download_dir_from(configured: &str) -> String {
     if configured.is_empty() {
         default_download_dir()
     } else {
-        configured
+        configured.to_string()
     }
 }
 
-fn state_dir() -> PathBuf {
+fn effective_download_dir(state: &State<'_, AppState>) -> String {
+    let configured = state.settings.lock().unwrap().download_dir.clone();
+    effective_download_dir_from(&configured)
+}
+
+pub fn state_dir() -> PathBuf {
     store::config_dir()
         .unwrap_or_else(|| std::env::temp_dir())
         .join("librqbit")
 }
 
-/// Start downloading a magnet link. Returns the new torrent's snapshot.
+/// Start downloading a magnet link. Returns immediately with a snapshot
+/// ("resolving" while metadata is fetched from peers/DHT in the background).
 #[tauri::command]
 pub async fn start_download(
     state: State<'_, AppState>,
     magnet: String,
     output_folder: Option<String>,
+    name: Option<String>,
 ) -> Result<DownloadInfo, String> {
     let dir = effective_download_dir(&state);
-    let session = state.downloads.ensure_session(&dir, &state_dir()).await?;
-    let opts = AddTorrentOptions {
-        output_folder,
-        overwrite: true,
-        ..Default::default()
-    };
-    let response = session
-        .add_torrent(AddTorrent::from_url(&magnet), Some(opts))
+    state
+        .downloads
+        .start_download(dir, state_dir(), magnet, output_folder, name)
         .await
-        .map_err(|e| format!("could not add torrent: {e}"))?;
-    match response.into_handle() {
-        Some(handle) => {
-            let id = handle.id();
-            Ok(snapshot(id, &handle))
-        }
-        None => Err("torrent is already managed".to_string()),
-    }
 }
 
-/// Snapshot of every managed torrent.
+/// Snapshot of every managed or resolving torrent.
 #[tauri::command]
 pub async fn list_downloads(state: State<'_, AppState>) -> Result<Vec<DownloadInfo>, String> {
     let dir = effective_download_dir(&state);
-    let session = state.downloads.ensure_session(&dir, &state_dir()).await?;
-    let out = std::cell::RefCell::new(Vec::new());
-    session.with_torrents(|torrents| {
-        for (id, handle) in torrents {
-            out.borrow_mut().push(snapshot(id, handle));
-        }
-    });
-    Ok(out.into_inner())
+    state.downloads.list_downloads(&dir, &state_dir()).await
 }
 
 #[tauri::command]
@@ -227,7 +444,7 @@ pub async fn resume_download(state: State<'_, AppState>, id: usize) -> Result<()
     session.unpause(&handle).await.map_err(|e| e.to_string())
 }
 
-/// Remove a torrent from the session; optionally delete its files.
+/// Remove a torrent from the session (or cancel a pending magnet); optionally delete its files.
 #[tauri::command]
 pub async fn remove_download(
     state: State<'_, AppState>,
@@ -235,11 +452,10 @@ pub async fn remove_download(
     delete_files: bool,
 ) -> Result<(), String> {
     let dir = effective_download_dir(&state);
-    let session = state.downloads.ensure_session(&dir, &state_dir()).await?;
-    session
-        .delete(librqbit::api::TorrentIdOrHash::Id(id), delete_files)
+    state
+        .downloads
+        .remove_download(&dir, &state_dir(), id, delete_files)
         .await
-        .map_err(|e| e.to_string())
 }
 
 /// Reveal a path (folder or file) in the system file manager.
@@ -553,11 +769,11 @@ fn runtime_uid_gid() -> (String, String, Option<std::path::PathBuf>) {
                 return (
                     name.to_string(),
                     name.to_string(),
-                    Some(dir.join("phlud-shares")),
+                    Some(dir.join("tortuga-shares")),
                 );
             }
         }
-        return ("1000".into(), "1000".into(), Some(dir.join("phlud-shares")));
+        return ("1000".into(), "1000".into(), Some(dir.join("tortuga-shares")));
     }
     ("1000".into(), "1000".into(), None)
 }
@@ -721,5 +937,127 @@ pub async fn connect_smb_share(
     {
         let _ = url;
         Err("Mounting is not supported on this platform.".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn temp_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!(
+            "tortuga-test-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dl_dir = tmp.join("downloads");
+        let st_dir = tmp.join("state");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::create_dir_all(&st_dir).unwrap();
+        (tmp, dl_dir, st_dir)
+    }
+
+    #[tokio::test]
+    async fn start_download_does_not_block_on_unreachable_magnet() {
+        let (tmp, dl_dir, st_dir) = temp_dirs("nonblock");
+        let mgr = Arc::new(DownloadManager::new());
+        let magnet = "magnet:?xt=urn:btih:000000000000000000000000000000000000dead&dn=Unreachable+Test";
+
+        let info = tokio::time::timeout(
+            Duration::from_secs(2),
+            mgr.start_download(
+                dl_dir.display().to_string(),
+                st_dir.clone(),
+                magnet.to_string(),
+                None,
+                Some("My Torrent".to_string()),
+            ),
+        )
+        .await
+        .expect("start_download must return immediately without waiting for peers")
+        .expect("start_download should succeed");
+
+        assert_eq!(info.state, "resolving");
+        assert_eq!(info.name, "My Torrent");
+        assert_eq!(info.info_hash, "000000000000000000000000000000000000dead");
+        assert_eq!(info.output_folder, dl_dir.display().to_string());
+
+        // Appears in list_downloads right away.
+        let list = mgr
+            .list_downloads(&dl_dir.display().to_string(), &st_dir)
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, info.id);
+        assert_eq!(list[0].state, "resolving");
+
+        // Rapid duplicate click deduplicates cleanly and returns the same pending entry.
+        let dup = mgr
+            .start_download(
+                dl_dir.display().to_string(),
+                st_dir.clone(),
+                magnet.to_string(),
+                None,
+                Some("My Torrent".to_string()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup.id, info.id);
+
+        // Removing cancels the pending task and clears it from the list.
+        mgr.remove_download(&dl_dir.display().to_string(), &st_dir, info.id, false)
+            .await
+            .unwrap();
+        let after = mgr
+            .list_downloads(&dl_dir.display().to_string(), &st_dir)
+            .await
+            .unwrap();
+        assert!(after.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn start_download_rejects_invalid_magnet_immediately() {
+        let (tmp, dl_dir, st_dir) = temp_dirs("invalid");
+        let mgr = Arc::new(DownloadManager::new());
+
+        let err = mgr
+            .start_download(
+                dl_dir.display().to_string(),
+                st_dir,
+                "not-a-magnet".to_string(),
+                None,
+                None,
+            )
+            .await
+            .err()
+            .expect("invalid magnet must fail");
+        assert!(err.contains("invalid magnet"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn start_download_rejects_unmounted_tortuga_share() {
+        let (tmp, dl_dir, st_dir) = temp_dirs("unmounted");
+        let mgr = Arc::new(DownloadManager::new());
+        let magnet = "magnet:?xt=urn:btih:000000000000000000000000000000000000beef";
+        let err = mgr
+            .start_download(
+                dl_dir.display().to_string(),
+                st_dir,
+                magnet.to_string(),
+                Some("/run/user/1000/tortuga-shares/nonexistent-share/Videos".to_string()),
+                None,
+            )
+            .await
+            .err()
+            .expect("unmounted share must fail fast");
+        assert!(err.contains("not mounted"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

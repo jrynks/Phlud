@@ -1,5 +1,5 @@
 //! Persistence: settings and saved torrents as JSON in the app config dir
-//! (`<config>/dev.phlud/`). Plain files, no account, no license checks.
+//! (`<config>/dev.tortuga/`). Plain files, no account, no license checks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::models::{Settings, Torrent};
 
 pub fn config_dir() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("dev.phlud"))
+    dirs::config_dir().map(|d| d.join("dev.tortuga"))
 }
 
 fn settings_path() -> Option<PathBuf> {

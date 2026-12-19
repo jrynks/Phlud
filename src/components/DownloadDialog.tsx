@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
 import type { DownloadTag, Torrent } from "../types";
+import { CloseIcon, DownloadIcon, FolderIcon, PlusIcon, SpinnerIcon, TagIcon } from "./Icons";
 
 interface Props {
   torrent: Torrent;
@@ -32,15 +33,28 @@ export default function DownloadDialog({
   const [creating, setCreating] = useState(tags.filter((t) => t.name.trim()).length === 0);
   const [name, setName] = useState("");
   const [folder, setFolder] = useState("");
+  const [starting, setStarting] = useState<string | null>(null);
+  const mountedRef = useRef(true);
 
-  const start = async (outputFolder: string | null) => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const start = async (key: string, outputFolder: string | null) => {
+    if (starting !== null) return;
+    setStarting(key);
     try {
-      await api.startDownload(magnet, outputFolder);
-      onToast("Download started");
+      await api.startDownload(magnet, outputFolder, torrent.name);
+      if (!mountedRef.current) return;
+      onToast("Cargo transfer started");
       onStarted();
     } catch (e) {
+      if (!mountedRef.current) return;
       onToast(`Download failed: ${e}`);
-      onClose();
+      setStarting(null);
     }
   };
 
@@ -48,13 +62,13 @@ export default function DownloadDialog({
 
   const createTagAndStart = async () => {
     const cleanName = name.trim();
-    if (!cleanName) return;
+    if (!cleanName || starting !== null) return;
     let tag: DownloadTag | undefined = namedTags.find((t) => t.name === cleanName);
     if (!tag) {
       tag = { name: cleanName, folder: folder.trim() };
       onCreateTag(tag);
     }
-    await start(tag.folder.trim() ? tag.folder : null);
+    await start("__create__", tag.folder.trim() ? tag.folder : null);
   };
 
   const pickFolder = async () => {
@@ -63,82 +77,162 @@ export default function DownloadDialog({
   };
 
   return (
-    <div className="modal-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div
+      className="modal-overlay"
+      onMouseDown={(e) => e.target === e.currentTarget && starting === null && onClose()}
+    >
       <div className="modal-card" role="dialog" aria-label="Download torrent">
-        <h3>Download</h3>
-        <p className="modal-subtitle" title={torrent.name}>
-          {torrent.name}
-        </p>
+        <div className="modal-header">
+          <div className="modal-title-group">
+            <span className="modal-icon">
+              <DownloadIcon size={17} />
+            </span>
+            <div>
+              <h3>Stow Cargo</h3>
+              <p className="modal-subtitle" title={torrent.name}>
+                {torrent.name}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={starting !== null}
+            onClick={onClose}
+            aria-label="Close"
+          >
+            <CloseIcon size={16} />
+          </button>
+        </div>
 
         {creating ? (
           <div className="tag-form">
-            <label>
-              Tag name
+            <label className="field-label">
+              <span>Destination tag</span>
               <input
                 type="text"
                 autoFocus
                 value={name}
-                placeholder="e.g. Movies, Linux ISOs…"
+                disabled={starting !== null}
+                placeholder="e.g. Movies, Linux ISOs, Music…"
                 onChange={(e) => setName(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && createTagAndStart()}
               />
             </label>
-            <label>
-              Folder
+            <label className="field-label">
+              <span>Folder</span>
               <div className="folder-row">
                 <input
                   type="text"
                   value={folder}
+                  disabled={starting !== null}
                   placeholder="Empty = default download folder"
                   onChange={(e) => setFolder(e.target.value)}
                 />
-                <button type="button" className="btn" onClick={pickFolder}>
-                  Choose…
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={starting !== null}
+                  onClick={pickFolder}
+                >
+                  <FolderIcon size={14} /> Choose…
                 </button>
               </div>
             </label>
             <div className="modal-actions">
-              {namedTags.length > 0 && (
-                <button className="btn" onClick={() => setCreating(false)}>
+              {namedTags.length > 0 ? (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={starting !== null}
+                  onClick={() => setCreating(false)}
+                >
                   Back
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={starting !== null}
+                  onClick={() => start("__default__", null)}
+                >
+                  Use default folder
                 </button>
               )}
               <button
+                type="button"
                 className="btn primary"
-                disabled={!name.trim()}
+                disabled={!name.trim() || starting !== null}
                 onClick={createTagAndStart}
               >
-                Download
+                {starting === "__create__" ? (
+                  <>
+                    <SpinnerIcon size={14} /> Starting…
+                  </>
+                ) : (
+                  "Start download"
+                )}
               </button>
             </div>
           </div>
         ) : (
           <>
             <div className="tag-choices">
-              <button className="tag-choice" onClick={() => start(null)}>
-                <span className="tag-choice-name">Default folder</span>
-                <span className="tag-choice-folder">
-                  {defaultDir.trim() || "System Downloads"}
+              <button
+                type="button"
+                className="tag-choice"
+                disabled={starting !== null}
+                onClick={() => start("__default__", null)}
+              >
+                <span className="tag-choice-icon">
+                  {starting === "__default__" ? <SpinnerIcon size={15} /> : <FolderIcon size={15} />}
+                </span>
+                <span className="tag-choice-body">
+                  <span className="tag-choice-name">
+                    {starting === "__default__" ? "Starting…" : "Default folder"}
+                  </span>
+                  <span className="tag-choice-folder">
+                    {defaultDir.trim() || "System Downloads"}
+                  </span>
                 </span>
               </button>
               {namedTags.map((tag) => (
                 <button
+                  type="button"
                   key={tag.name}
                   className="tag-choice"
-                  onClick={() => start(tag.folder.trim() ? tag.folder : null)}
+                  disabled={starting !== null}
+                  onClick={() => start(tag.name, tag.folder.trim() ? tag.folder : null)}
                 >
-                  <span className="tag-choice-name">{tag.name}</span>
-                  <span className="tag-choice-folder">
-                    {tag.folder.trim() || "System Downloads"}
+                  <span className="tag-choice-icon">
+                    {starting === tag.name ? <SpinnerIcon size={15} /> : <TagIcon size={15} />}
+                  </span>
+                  <span className="tag-choice-body">
+                    <span className="tag-choice-name">
+                      {starting === tag.name ? "Starting…" : tag.name}
+                    </span>
+                    <span className="tag-choice-folder">
+                      {tag.folder.trim() || "System Downloads"}
+                    </span>
                   </span>
                 </button>
               ))}
             </div>
             <div className="modal-actions">
-              <button className="btn" onClick={() => setCreating(true)}>
-                ＋ New tag
+              <button
+                type="button"
+                className="btn"
+                disabled={starting !== null}
+                onClick={() => setCreating(true)}
+              >
+                <PlusIcon size={14} /> New tag
               </button>
-              <button className="btn" onClick={onClose}>
+              <button
+                type="button"
+                className="btn subtle"
+                disabled={starting !== null}
+                onClick={onClose}
+              >
                 Cancel
               </button>
             </div>

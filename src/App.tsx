@@ -1,12 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
-import type { DownloadTag, Settings, SortOrder, Torrent } from "./types";
+import type { BrowseCardIcon, DownloadTag, Settings, SortOrder, Torrent } from "./types";
 import { BROWSE_CARDS, SORT_NAMES } from "./types";
 import ResultsTable from "./components/ResultsTable";
 import FilterPanel, { EMPTY_FILTERS, type Filters } from "./components/FilterPanel";
 import SettingsPage from "./components/SettingsPage";
 import DownloadsView from "./components/DownloadsView";
 import DownloadDialog from "./components/DownloadDialog";
+import {
+  AnchorIcon,
+  BookmarkIcon,
+  CalendarIcon,
+  ClockIcon,
+  CloseIcon,
+  CompassIcon,
+  CompassRoseWatermark,
+  CopyIcon,
+  FlameIcon,
+  HelmIcon,
+  MoonIcon,
+  SearchIcon,
+  SpinnerIcon,
+  SunIcon,
+  TrashIcon,
+  TrendIcon,
+} from "./components/Icons";
+import tortugaEmblem from "./assets/tortuga-emblem.webp";
+import tortugaHarbor from "./assets/tortuga-harbor.webp";
 import "./App.css";
 
 type View = "search" | "saved" | "downloads" | "settings";
@@ -55,6 +75,19 @@ function compare(a: Torrent, b: Torrent, sort: SortOrder): number {
   }
 }
 
+function BrowseIcon({ icon, size = 18 }: { icon: BrowseCardIcon; size?: number }) {
+  switch (icon) {
+    case "flame":
+      return <FlameIcon size={size} />;
+    case "trend":
+      return <TrendIcon size={size} />;
+    case "calendar":
+      return <CalendarIcon size={size} />;
+    case "clock":
+      return <ClockIcon size={size} />;
+  }
+}
+
 export default function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [view, setView] = useState<View>("search");
@@ -68,11 +101,15 @@ export default function App() {
   const [sort, setSort] = useState<SortOrder>(0);
   const [sortAsc, setSortAsc] = useState(false);
   const [saved, setSaved] = useState<Torrent[]>([]);
+  const [activeDownloads, setActiveDownloads] = useState(0);
   const [online, setOnline] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
+  const [resolvedDark, setResolvedDark] = useState(true);
   const [downloadTarget, setDownloadTarget] = useState<{ torrent: Torrent; magnet: string } | null>(
     null,
   );
+  const [resolvingId, setResolvingId] = useState<string | null>(null);
+  const [copyingId, setCopyingId] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const toastTimer = useRef<number | undefined>(undefined);
   const suggTimer = useRef<number | undefined>(undefined);
@@ -80,16 +117,45 @@ export default function App() {
   const showToast = useCallback((message: string) => {
     setToast(message);
     window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 2500);
+    toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
 
   // ---- Startup: load settings + saved list -------------------------------
   useEffect(() => {
-    api.getSettings().then((s) => {
-      setSettings(s);
-      setSort((s.sort as SortOrder) ?? 0);
-    });
-    api.listSaved().then(setSaved);
+    api
+      .getSettings()
+      .then((s) => {
+        setSettings(s);
+        setSort((s.sort as SortOrder) ?? 0);
+      })
+      .catch(() => undefined);
+    api
+      .listSaved()
+      .then(setSaved)
+      .catch(() => undefined);
+  }, []);
+
+  // ---- Lightweight badge polling for active downloads --------------------
+  useEffect(() => {
+    let alive = true;
+    const poll = () => {
+      api
+        .listDownloads()
+        .then((list) => {
+          if (!alive) return;
+          const active = list.filter(
+            (d) => d.state === "downloading" || d.state === "resolving" || d.state === "initializing",
+          ).length;
+          setActiveDownloads(active);
+        })
+        .catch(() => undefined);
+    };
+    poll();
+    const id = window.setInterval(poll, 5000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
   }, []);
 
   // ---- Theme & text size --------------------------------------------------
@@ -99,6 +165,7 @@ export default function App() {
       const systemDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
       const dark =
         settings.theme === "dark" || (settings.theme === "system" && systemDark);
+      setResolvedDark(dark);
       document.documentElement.dataset.theme = dark ? "dark" : "light";
       document.documentElement.dataset.textsize = String(settings.text_size);
     };
@@ -147,7 +214,7 @@ export default function App() {
       if (e.key === "/" && !typing) {
         e.preventDefault();
         setView("search");
-        searchInputRef.current?.focus();
+        window.setTimeout(() => searchInputRef.current?.focus(), 0);
       }
       if (e.key === "Escape") {
         setShowSuggestions(false);
@@ -165,6 +232,11 @@ export default function App() {
     },
     [showToast],
   );
+
+  const toggleQuickTheme = () => {
+    if (!settings) return;
+    updateSettings({ ...settings, theme: resolvedDark ? "light" : "dark" });
+  };
 
   // ---- Search ---------------------------------------------------------------
   const fetchPage = useCallback(
@@ -204,6 +276,7 @@ export default function App() {
       setShowSuggestions(false);
       setView("search");
       setSort((settings?.sort as SortOrder) ?? 0);
+      setSortAsc(false);
       const session = await api.newSession();
       const state: ResultsState = {
         ...INITIAL_RESULTS,
@@ -214,9 +287,13 @@ export default function App() {
       };
       setResults(state);
       if (settings?.remember_searches) {
-        api.addRecent(clean).catch(() => undefined);
+        api
+          .addRecent(clean)
+          .then((recent) =>
+            setSettings((prev) => (prev ? { ...prev, recent } : prev)),
+          )
+          .catch(() => undefined);
       }
-      // Search pages are 0-indexed (verified live: page 0 returns the first batch).
       await fetchPage(state, 0, false);
     },
     [fetchPage, settings],
@@ -243,12 +320,19 @@ export default function App() {
     [fetchPage],
   );
 
+  const returnHome = () => {
+    setView("search");
+    setResults(INITIAL_RESULTS);
+    setFilters(EMPTY_FILTERS);
+    setQuery("");
+  };
+
   const loadMore = useCallback(() => {
     if (results.loading || !results.hasMore) return;
     fetchPage(results, results.page + 1, true);
   }, [results, fetchPage]);
 
-  // Auto-retry once back online (mirrors the original app's reconnect behaviour).
+  // Auto-retry once back online.
   const retryRef = useRef(results);
   retryRef.current = results;
   useEffect(() => {
@@ -364,11 +448,29 @@ export default function App() {
   };
 
   const onStartDownload = async (t: Torrent) => {
+    if (resolvingId !== null) return;
+    setResolvingId(t.id);
     try {
       const magnet = await resolveMagnet(t);
       setDownloadTarget({ torrent: t, magnet });
     } catch (e) {
       showToast(`Could not resolve magnet: ${e}`);
+    } finally {
+      setResolvingId(null);
+    }
+  };
+
+  const onCopyMagnet = async (t: Torrent) => {
+    if (copyingId !== null) return;
+    setCopyingId(t.id);
+    try {
+      const magnet = await resolveMagnet(t);
+      await api.copyText(magnet);
+      showToast("Magnet link copied to clipboard");
+    } catch (e) {
+      showToast(`Could not copy magnet: ${e}`);
+    } finally {
+      setCopyingId(null);
     }
   };
 
@@ -387,10 +489,10 @@ export default function App() {
     try {
       if (savedIds.has(t.id)) {
         setSaved(await api.removeSaved(t.id));
-        showToast("Removed from saved");
+        showToast("Removed from Vault");
       } else {
         setSaved(await api.addSaved(t));
-        showToast("Saved");
+        showToast("Stowed in Vault");
       }
     } catch (e) {
       showToast(String(e));
@@ -414,247 +516,430 @@ export default function App() {
 
   // ---- Render --------------------------------------------------------------------
   if (!settings) {
-    return <div className="app-loading">Loading Phlud…</div>;
+    return (
+      <div className="app-loading">
+        <img src={tortugaEmblem} alt="" className="loading-emblem" />
+        <span>Entering Tortuga Harbor…</span>
+      </div>
+    );
   }
 
   const recent = settings.remember_searches ? settings.recent : [];
+  const hasActiveResults =
+    results.torrents.length > 0 || results.loading || results.error !== null;
+
+  const searchBar = (
+    <div className="search-row">
+      <div className="search-box">
+        <span className="search-leading-icon">
+          <SearchIcon size={17} />
+        </span>
+        <input
+          ref={searchInputRef}
+          type="text"
+          placeholder="Search movies, Linux ISOs, archives, music…"
+          value={query}
+          autoComplete="off"
+          onChange={(e) => onQueryChange(e.target.value)}
+          onKeyDown={onSearchKeyDown}
+          onFocus={() => {
+            setSearchFocused(true);
+            setShowSuggestions(suggestions.length > 0);
+          }}
+          onBlur={() =>
+            window.setTimeout(() => {
+              setShowSuggestions(false);
+              setSearchFocused(false);
+            }, 150)
+          }
+        />
+        <div className="search-trailing">
+          {query && (
+            <button
+              type="button"
+              className="search-clear"
+              title="Clear search"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                setQuery("");
+                setSuggestions([]);
+                setShowSuggestions(false);
+                searchInputRef.current?.focus();
+              }}
+            >
+              <CloseIcon size={14} />
+            </button>
+          )}
+          <span className="kbd-hint" aria-hidden="true">
+            <kbd>/</kbd>
+          </span>
+        </div>
+
+        {showSuggestions && (
+          <ul className="suggestions">
+            {suggestions.map((s, i) => (
+              <li
+                key={s}
+                className={i === suggIndex ? "selected" : ""}
+                onMouseDown={() => startSearch(s)}
+              >
+                <SearchIcon size={13} className="sugg-icon" />
+                <span>{s}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {!showSuggestions &&
+          searchFocused &&
+          query.trim() === "" &&
+          recent.length > 0 && (
+            <div className="recent-searches">
+              <div className="recent-header">
+                <span>Recent voyages</span>
+                <button className="btn subtle" onMouseDown={clearRecent}>
+                  Clear
+                </button>
+              </div>
+              <div className="recent-chips">
+                {recent.map((r) => (
+                  <button key={r} className="chip" onMouseDown={() => startSearch(r)}>
+                    {r}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+      </div>
+      <button
+        className="btn primary search-submit"
+        onClick={() => startSearch(query)}
+        disabled={results.loading || query.trim() === ""}
+      >
+        {results.loading ? <SpinnerIcon size={15} /> : "Search"}
+      </button>
+    </div>
+  );
 
   return (
-    <div className="app">
-      <header className="topbar">
-        <span className="logo">🌀 Phlud</span>
-        <nav>
+    <div className="app-shell">
+      <aside className="sidebar">
+        <button
+          type="button"
+          className="brand"
+          onClick={returnHome}
+          title="Return to Tortuga Harbor"
+        >
+          <img src={tortugaEmblem} alt="Tortuga" className="brand-emblem" />
+          <div className="brand-text">
+            <span className="brand-name">TORTUGA</span>
+            <span className="brand-tagline">FREE PORT</span>
+          </div>
+        </button>
+
+        <nav className="sidebar-nav" aria-label="Main navigation">
           <button
-            className={view === "search" ? "nav-btn active" : "nav-btn"}
+            type="button"
+            className={view === "search" ? "nav-item active" : "nav-item"}
             onClick={() => setView("search")}
           >
-            Search
+            <CompassIcon size={17} />
+            <span className="nav-label">Harbor</span>
           </button>
+
           <button
-            className={view === "saved" ? "nav-btn active" : "nav-btn"}
+            type="button"
+            className={view === "saved" ? "nav-item active" : "nav-item"}
             onClick={() => setView("saved")}
           >
-            Saved{saved.length > 0 ? ` (${saved.length})` : ""}
+            <BookmarkIcon size={17} />
+            <span className="nav-label">Vault</span>
+            {saved.length > 0 && <span className="nav-badge">{saved.length}</span>}
           </button>
+
           <button
-            className={view === "downloads" ? "nav-btn active" : "nav-btn"}
+            type="button"
+            className={view === "downloads" ? "nav-item active" : "nav-item"}
             onClick={() => setView("downloads")}
           >
-            Downloads
+            <AnchorIcon size={17} />
+            <span className="nav-label">Cargo</span>
+            {activeDownloads > 0 && (
+              <span className="nav-badge live">{activeDownloads}</span>
+            )}
           </button>
+
           <button
-            className={view === "settings" ? "nav-btn active" : "nav-btn"}
+            type="button"
+            className={view === "settings" ? "nav-item active" : "nav-item"}
             onClick={() => setView("settings")}
           >
-            Settings
+            <HelmIcon size={17} />
+            <span className="nav-label">Helm</span>
           </button>
         </nav>
-      </header>
 
-      {!online && (
-        <div className="banner offline">
-          You are offline. Phlud will search again as soon as you are back online.
+        <div className="sidebar-footer">
+          <div className={`status-pill ${online ? "online" : "offline"}`}>
+            <span className="status-dot" />
+            <span>{online ? "Open Sea" : "Offline"}</span>
+          </div>
+          <button
+            type="button"
+            className="theme-toggle"
+            onClick={toggleQuickTheme}
+            title={resolvedDark ? "Switch to sunlit vellum (Light)" : "Switch to midnight harbor (Dark)"}
+          >
+            {resolvedDark ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+          </button>
         </div>
-      )}
+      </aside>
 
-      {view === "search" && (
-        <main>
-          <div className="search-row">
-            <div className="search-box">
-              <input
-                ref={searchInputRef}
-                type="text"
-                placeholder="Search torrents…"
-                value={query}
-                autoComplete="off"
-                onChange={(e) => onQueryChange(e.target.value)}
-                onKeyDown={onSearchKeyDown}
-                onFocus={() => {
-                  setSearchFocused(true);
-                  setShowSuggestions(suggestions.length > 0);
-                }}
-                onBlur={() =>
-                  window.setTimeout(() => {
-                    setShowSuggestions(false);
-                    setSearchFocused(false);
-                  }, 150)
-                }
-              />
-              <span className="kbd-hint" aria-hidden="true">
-                <kbd>/</kbd>
-              </span>
-              {showSuggestions && (
-                <ul className="suggestions">
-                  {suggestions.map((s, i) => (
-                    <li
-                      key={s}
-                      className={i === suggIndex ? "selected" : ""}
-                      onMouseDown={() => startSearch(s)}
-                    >
-                      {s}
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {!showSuggestions &&
-                searchFocused &&
-                query.trim() === "" &&
-                recent.length > 0 && (
-                <div className="recent-searches">
-                  <div className="recent-header">
-                    <span>Recent searches</span>
-                    <button className="btn subtle" onClick={clearRecent}>
-                      Clear
-                    </button>
+      <div className="workspace">
+        {!online && (
+          <div className="banner offline">
+            Becalmed — you are offline. Tortuga will resume searching as soon as connection returns.
+          </div>
+        )}
+
+        {view === "search" && (
+          <main className={hasActiveResults ? "main-content compact-mode" : "main-content hero-mode"}>
+            {!hasActiveResults ? (
+              <>
+                <section
+                  className="harbor-hero"
+                  style={{ ["--hero-img" as string]: `url(${tortugaHarbor})` }}
+                >
+                  <div className="harbor-hero-scrim" />
+                  <div className="harbor-hero-content">
+                    <span className="harbor-eyebrow">
+                      ÎLE DE LA TORTUE · 20°02′N 72°47′W
+                    </span>
+                    <h1 className="harbor-title">Chart the Open Seas</h1>
+                    <p className="harbor-subtitle">
+                      Search across every port at once — free, sovereign, and unlimited.
+                    </p>
+                    <div className="hero-search-wrap">{searchBar}</div>
                   </div>
-                  <div className="recent-chips">
-                    {recent.map((r) => (
-                      <button key={r} className="chip" onMouseDown={() => startSearch(r)}>
-                        {r}
+                </section>
+
+                <section className="discovery-section">
+                  <div className="section-label-row">
+                    <span className="section-kicker">Curated Currents</span>
+                    <span className="section-hint">Browse the busiest routes right now</span>
+                  </div>
+                  <div className="browse-cards">
+                    {BROWSE_CARDS.map((card, i) => (
+                      <button
+                        key={card.title}
+                        type="button"
+                        className="browse-card"
+                        onClick={() => startBrowse(i)}
+                      >
+                        <span className="browse-icon">
+                          <BrowseIcon icon={card.icon} size={18} />
+                        </span>
+                        <span className="browse-card-text">
+                          <span className="browse-title">{card.title}</span>
+                          <span className="browse-subtitle">{card.subtitle}</span>
+                        </span>
                       </button>
                     ))}
                   </div>
+                </section>
+              </>
+            ) : (
+              <>
+                <div
+                  className="compact-harbor-bar"
+                  style={{ ["--hero-img" as string]: `url(${tortugaHarbor})` }}
+                >
+                  <div className="compact-harbor-scrim" />
+                  <div className="compact-harbor-inner">
+                    {searchBar}
+                    <div className="quick-browse-strip">
+                      {BROWSE_CARDS.map((card, i) => (
+                        <button
+                          key={card.title}
+                          type="button"
+                          className={`quick-browse-pill ${
+                            results.mode === "browse" && results.cardIndex === i ? "active" : ""
+                          }`}
+                          onClick={() => startBrowse(i)}
+                        >
+                          <BrowseIcon icon={card.icon} size={13} />
+                          <span>{card.title}</span>
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="quick-browse-pill ghost"
+                        onClick={returnHome}
+                        title="Return to Harbor overview"
+                      >
+                        Harbor overview
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {results.error && (
+                  <div className="banner error">
+                    <span>{results.error}</span>
+                    <button
+                      className="btn subtle"
+                      onClick={() => fetchPage(results, results.page, results.page > 0)}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+
+                {(results.torrents.length > 0 || results.loading) && (
+                  <div className="results-section">
+                    {results.torrents.length > 0 && (
+                      <FilterPanel
+                        filters={filters}
+                        onChange={setFilters}
+                        sites={sites}
+                        kinds={kinds}
+                      />
+                    )}
+                    <div className="results-header">
+                      <div className="results-summary">
+                        <span className="results-title">
+                          {results.mode === "search"
+                            ? `“${results.query}”`
+                            : BROWSE_CARDS[results.cardIndex].title}
+                        </span>
+                        <span className="results-meta">
+                          {visible.length} {visible.length === 1 ? "result" : "results"} · sorted by{" "}
+                          {SORT_NAMES[sort]}
+                          {sortAsc ? " ▲" : ""}
+                        </span>
+                      </div>
+                    </div>
+                    <ResultsTable
+                      torrents={visible}
+                      sort={sort}
+                      sortAsc={sortAsc}
+                      onSort={onColumnSort}
+                      onSave={onToggleSave}
+                      onDownload={onStartDownload}
+                      onCopyMagnet={onCopyMagnet}
+                      resolvingId={resolvingId}
+                      copyingId={copyingId}
+                      isSaved={(t) => savedIds.has(t.id)}
+                      loading={results.loading}
+                    />
+                    {results.hasMore && (
+                      <div className="load-more-row">
+                        <button className="btn" onClick={loadMore} disabled={results.loading}>
+                          {results.loading ? (
+                            <>
+                              <SpinnerIcon size={14} /> Loading more…
+                            </>
+                          ) : (
+                            "Load more results"
+                          )}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </main>
+        )}
+
+        {view === "saved" && (
+          <main className="main-content">
+            <div className="view-header">
+              <div>
+                <h2 className="view-title">The Vault</h2>
+                <p className="view-subtitle">
+                  {saved.length === 0
+                    ? "Your bookmarked torrents, kept locally."
+                    : `${saved.length} stowed ${saved.length === 1 ? "torrent" : "torrents"}`}
+                </p>
+              </div>
+              {saved.length > 0 && (
+                <div className="view-header-actions">
+                  <button
+                    className="btn"
+                    onClick={() =>
+                      api
+                        .copyText(
+                          saved
+                            .map((t) => t.magnet || t.page)
+                            .filter(Boolean)
+                            .join("\n"),
+                        )
+                        .then(() => showToast("All vaulted links copied"))
+                    }
+                  >
+                    <CopyIcon size={14} /> Copy all links
+                  </button>
+                  <button
+                    className="btn danger"
+                    onClick={async () => {
+                      for (const t of [...saved]) await onRemoveSaved(t);
+                      showToast("Vault cleared");
+                    }}
+                  >
+                    <TrashIcon size={14} /> Clear vault
+                  </button>
                 </div>
               )}
             </div>
-            <button
-              className="btn primary"
-              onClick={() => startSearch(query)}
-              disabled={results.loading || query.trim() === ""}
-            >
-              Search
-            </button>
-          </div>
 
-          <div className="browse-cards">
-            {BROWSE_CARDS.map((card, i) => (
-              <button
-                key={card.title}
-                className={`browse-card ${
-                  results.mode === "browse" && results.cardIndex === i ? "active" : ""
-                }`}
-                onClick={() => startBrowse(i)}
-              >
-                <span className="browse-icon">{card.icon}</span>
-                <span className="browse-title">{card.title}</span>
-                <span className="browse-subtitle">{card.subtitle}</span>
-              </button>
-            ))}
-          </div>
-
-          {results.error && (
-            <div className="banner error">
-              {results.error}{" "}
-              <button
-                className="btn subtle"
-                onClick={() => fetchPage(results, results.page, results.page > 0)}
-              >
-                Retry
-              </button>
-            </div>
-          )}
-
-          {results.torrents.length > 0 && (
-            <>
-              <FilterPanel filters={filters} onChange={setFilters} sites={sites} kinds={kinds} />
-              <div className="results-header">
-                <span>
-                  {results.mode === "search"
-                    ? `Results for “${results.query}”`
-                    : BROWSE_CARDS[results.cardIndex].title}{" "}
-                  — {visible.length} shown · sorted by {SORT_NAMES[sort]}
-                  {sortAsc ? " ▲" : ""}
-                </span>
+            {saved.length === 0 ? (
+              <div className="empty-state">
+                <CompassRoseWatermark className="empty-compass" />
+                <h3>Your vault is empty</h3>
+                <p>
+                  Bookmark any torrent from the Harbor to keep its magnet and details close at hand.
+                </p>
+                <button className="btn primary" onClick={() => setView("search")}>
+                  Explore the Harbor
+                </button>
               </div>
+            ) : (
               <ResultsTable
-                torrents={visible}
+                torrents={saved}
                 sort={sort}
                 sortAsc={sortAsc}
                 onSort={onColumnSort}
                 onSave={onToggleSave}
                 onDownload={onStartDownload}
-                isSaved={(t) => savedIds.has(t.id)}
-                loading={results.loading}
+                onCopyMagnet={onCopyMagnet}
+                resolvingId={resolvingId}
+                copyingId={copyingId}
+                isSaved={() => true}
               />
-              {results.hasMore && (
-                <div className="load-more-row">
-                  <button className="btn" onClick={loadMore} disabled={results.loading}>
-                    {results.loading ? "Loading…" : "Load more"}
-                  </button>
-                </div>
-              )}
-            </>
-          )}
+            )}
+          </main>
+        )}
 
-          {results.torrents.length === 0 && !results.loading && !results.error && (
-            <div className="hint">
-              Search across multiple torrent sites at once. Everything is free and
-              unlimited — no account, no limits.
-            </div>
-          )}
-        </main>
-      )}
-
-      {view === "saved" && (
-        <main>
-          <h2>Saved torrents</h2>
-          {saved.length === 0 ? (
-            <div className="hint">
-              Nothing saved yet. Use the ☆ button on any result to keep it here.
-            </div>
-          ) : (
-            <ResultsTable
-              torrents={saved}
-              sort={sort}
-              sortAsc={sortAsc}
-              onSort={onColumnSort}
-              onSave={onToggleSave}
-              onDownload={onStartDownload}
-              isSaved={() => true}
+        {view === "downloads" && (
+          <main className="main-content">
+            <DownloadsView
+              onToast={showToast}
+              onActiveCountChange={setActiveDownloads}
+              onExplore={() => setView("search")}
             />
-          )}
-          {saved.length > 0 && (
-            <div className="saved-actions">
-              <button
-                className="btn"
-                onClick={() =>
-                  api
-                    .copyText(
-                      saved
-                        .map((t) => t.magnet || t.page)
-                        .filter(Boolean)
-                        .join("\n"),
-                    )
-                    .then(() => showToast("Saved links copied"))
-                }
-              >
-                Copy all links
-              </button>
-              <button
-                className="btn danger"
-                onClick={async () => {
-                  for (const t of [...saved]) await onRemoveSaved(t);
-                  showToast("All removed");
-                }}
-              >
-                Clear all
-              </button>
-            </div>
-          )}
-        </main>
-      )}
+          </main>
+        )}
 
-      {view === "downloads" && (
-        <main>
-          <DownloadsView onToast={showToast} />
-        </main>
-      )}
-
-      {view === "settings" && (
-        <main>
-          <SettingsPage settings={settings} onChange={updateSettings} />
-        </main>
-      )}
+        {view === "settings" && (
+          <main className="main-content">
+            <SettingsPage
+              settings={settings}
+              onChange={updateSettings}
+              emblemSrc={tortugaEmblem}
+            />
+          </main>
+        )}
+      </div>
 
       {downloadTarget && settings && (
         <DownloadDialog
@@ -672,7 +957,12 @@ export default function App() {
         />
       )}
 
-      {toast && <div className="toast">{toast}</div>}
+      {toast && (
+        <div className="toast" role="status" aria-live="polite">
+          <span className="toast-dot" />
+          {toast}
+        </div>
+      )}
     </div>
   );
 }

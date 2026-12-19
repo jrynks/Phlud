@@ -1,10 +1,20 @@
 import type { SortOrder, Torrent } from "../types";
 import { formatAge, formatBytes, formatCount } from "../format";
+import {
+  BookmarkIcon,
+  DownloadIcon,
+  MagnetIcon,
+  SpinnerIcon,
+  VerifiedIcon,
+} from "./Icons";
 
 export interface RowActions {
   onSave: (t: Torrent) => void;
   isSaved: (t: Torrent) => boolean;
   onDownload?: (t: Torrent) => void;
+  onCopyMagnet?: (t: Torrent) => void;
+  resolvingId?: string | null;
+  copyingId?: string | null;
 }
 
 interface Props extends RowActions {
@@ -17,13 +27,19 @@ interface Props extends RowActions {
 
 const COLUMNS: { label: string; sort?: SortOrder; className?: string }[] = [
   { label: "Name" },
-  { label: "Size", sort: 3 },
-  { label: "Seeds", sort: 0 },
-  { label: "Leechs", sort: 1 },
-  { label: "Age", sort: 2 },
-  { label: "Site" },
+  { label: "Size", sort: 3, className: "num-col" },
+  { label: "Seeds", sort: 0, className: "num-col" },
+  { label: "Leechs", sort: 1, className: "num-col" },
+  { label: "Age", sort: 2, className: "num-col" },
+  { label: "Port" },
   { label: "Type" },
 ];
+
+function seedHealth(seeders: number): "high" | "mid" | "low" {
+  if (seeders >= 20) return "high";
+  if (seeders >= 5) return "mid";
+  return "low";
+}
 
 export default function ResultsTable({
   torrents,
@@ -32,6 +48,9 @@ export default function ResultsTable({
   onSort,
   onSave,
   onDownload,
+  onCopyMagnet,
+  resolvingId,
+  copyingId,
   isSaved,
   loading,
 }: Props) {
@@ -44,12 +63,15 @@ export default function ResultsTable({
               <th key={col.label} className={col.className}>
                 {col.sort !== undefined ? (
                   <button
+                    type="button"
                     className={`th-sort ${sort === col.sort ? "active" : ""}`}
                     onClick={() => onSort(col.sort as SortOrder)}
                     title="Sort by this column"
                   >
-                    {col.label}
-                    {sort === col.sort ? (sortAsc ? " ▲" : " ▼") : ""}
+                    <span>{col.label}</span>
+                    {sort === col.sort && (
+                      <span className="sort-arrow">{sortAsc ? "▲" : "▼"}</span>
+                    )}
                   </button>
                 ) : (
                   col.label
@@ -60,53 +82,92 @@ export default function ResultsTable({
           </tr>
         </thead>
         <tbody>
-          {torrents.map((t, i) => (
-            <tr key={t.id || i} className={t.adult ? "adult-row" : ""}>
-              <td className="name-cell" title={t.name}>
-                {t.verified && (
-                  <span className="badge verified" title="Verified">✓</span>
-                )}
-                {t.adult && (
-                  <span className="badge adult" title="Adult">18+</span>
-                )}
-                <span className="torrent-name">{t.name}</span>
-              </td>
-              <td className="num">{formatBytes(t.size)}</td>
-              <td className="num seeds">{formatCount(t.seeders)}</td>
-              <td className="num leechs">{formatCount(t.leechers)}</td>
-              <td className="num">{formatAge(t.age)}</td>
-              <td>{t.site}</td>
-              <td>{t.kind}</td>
-              <td className="actions-cell">
-                {onDownload && (
-                  <button
-                    className="icon-btn"
-                    title="Download torrent"
-                    onClick={() => onDownload(t)}
-                  >
-                    ⬇
-                  </button>
-                )}
-                <button
-                  className={`icon-btn ${isSaved(t) ? "saved" : ""}`}
-                  title={isSaved(t) ? "Remove from saved" : "Save torrent"}
-                  onClick={() => onSave(t)}
-                >
-                  {isSaved(t) ? "★" : "☆"}
-                </button>
-              </td>
-            </tr>
-          ))}
+          {torrents.map((t, i) => {
+            const saved = isSaved(t);
+            const isResolving = resolvingId === t.id;
+            const isCopying = copyingId === t.id;
+            return (
+              <tr key={t.id || i} className={t.adult ? "adult-row" : ""}>
+                <td className="name-cell" title={t.name}>
+                  <div className="name-wrap">
+                    {t.verified && (
+                      <span className="badge verified" title="Verified uploader">
+                        <VerifiedIcon size={12} />
+                      </span>
+                    )}
+                    {t.adult && (
+                      <span className="badge adult" title="Adult content">
+                        18+
+                      </span>
+                    )}
+                    <span className="torrent-name">{t.name}</span>
+                  </div>
+                </td>
+                <td className="num">{formatBytes(t.size)}</td>
+                <td className={`num seeds seeds-${seedHealth(t.seeders)}`}>
+                  <span className="seed-dot" aria-hidden="true" />
+                  {formatCount(t.seeders)}
+                </td>
+                <td className="num leechs">{formatCount(t.leechers)}</td>
+                <td className="num age-cell">{formatAge(t.age)}</td>
+                <td>
+                  {t.site ? <span className="meta-pill site-pill">{t.site}</span> : "—"}
+                </td>
+                <td>
+                  {t.kind ? <span className="meta-pill kind-pill">{t.kind}</span> : "—"}
+                </td>
+                <td className="actions-cell">
+                  <div className="row-actions">
+                    {onDownload && (
+                      <button
+                        type="button"
+                        className="icon-btn primary-action"
+                        title={isResolving ? "Resolving magnet…" : "Download torrent"}
+                        disabled={resolvingId !== null && resolvingId !== undefined}
+                        onClick={() => onDownload(t)}
+                      >
+                        {isResolving ? <SpinnerIcon size={15} /> : <DownloadIcon size={15} />}
+                      </button>
+                    )}
+                    {onCopyMagnet && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title={isCopying ? "Fetching magnet…" : "Copy magnet link"}
+                        disabled={copyingId !== null && copyingId !== undefined}
+                        onClick={() => onCopyMagnet(t)}
+                      >
+                        {isCopying ? <SpinnerIcon size={15} /> : <MagnetIcon size={15} />}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`icon-btn ${saved ? "saved" : ""}`}
+                      title={saved ? "Remove from Vault" : "Stow in Vault"}
+                      onClick={() => onSave(t)}
+                    >
+                      <BookmarkIcon size={15} filled={saved} />
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            );
+          })}
           {torrents.length === 0 && !loading && (
             <tr>
               <td colSpan={8} className="empty-cell">
-                No results.
+                No matching torrents found on these waters.
               </td>
             </tr>
           )}
         </tbody>
       </table>
-      {loading && <div className="loading-bar">Loading…</div>}
+      {loading && (
+        <div className="loading-bar">
+          <SpinnerIcon size={14} />
+          <span>Scanning ports…</span>
+        </div>
+      )}
     </div>
   );
 }
