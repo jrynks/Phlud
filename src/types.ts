@@ -38,6 +38,7 @@ export interface Settings {
   hidden_sites: string[]; // removed for good; never rediscovered
   download_dir: string; // empty = system Downloads folder
   download_tags: DownloadTag[];
+  minimize_to_tray: boolean;
 }
 
 export interface DownloadInfo {

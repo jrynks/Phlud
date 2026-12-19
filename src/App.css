@@ -1531,6 +1531,12 @@ select {
   border-top: 1px solid var(--border);
 }
 
+.scroll-sentinel {
+  height: 1px;
+  width: 100%;
+  pointer-events: none;
+}
+
 .load-more-row {
   display: flex;
   justify-content: center;

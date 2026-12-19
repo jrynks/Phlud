@@ -74,6 +74,21 @@ export default function SettingsPage({ settings, onChange, emblemSrc }: Props) {
               ))}
             </div>
           </div>
+
+          <label className="switch-row">
+            <div>
+              <span className="switch-title">Minimize to system tray</span>
+              <span className="switch-desc">
+                Keep transfers running in the tray when closing the window
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              className="toggle-switch"
+              checked={settings.minimize_to_tray}
+              onChange={(e) => set({ minimize_to_tray: e.target.checked })}
+            />
+          </label>
         </section>
 
         <section className="settings-card">

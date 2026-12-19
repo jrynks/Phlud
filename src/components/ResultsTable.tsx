@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useRef } from "react";
 import type { SortOrder, Torrent } from "../types";
 import { formatAge, formatBytes, formatCount } from "../format";
 import {
@@ -23,6 +24,10 @@ interface Props extends RowActions {
   sortAsc: boolean;
   onSort: (sort: SortOrder) => void;
   loading?: boolean;
+  hasMore?: boolean;
+  hasError?: boolean;
+  onLoadMore?: () => void;
+  resetScrollKey?: string;
 }
 
 const COLUMNS: { label: string; sort?: SortOrder; className?: string }[] = [
@@ -53,9 +58,77 @@ export default function ResultsTable({
   copyingId,
   isSaved,
   loading,
+  hasMore,
+  hasError,
+  onLoadMore,
+  resetScrollKey,
 }: Props) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const lastScrollTopRef = useRef(0);
+  const loadStateRef = useRef({ hasMore, loading, hasError, onLoadMore });
+  loadStateRef.current = { hasMore, loading, hasError, onLoadMore };
+
+  const hasLoadHandler = Boolean(onLoadMore);
+
+  useEffect(() => {
+    if (wrapRef.current) {
+      wrapRef.current.scrollTop = 0;
+    }
+    lastScrollTopRef.current = 0;
+  }, [resetScrollKey]);
+
+  const maybeLoadMore = useCallback(() => {
+    const {
+      hasMore: more,
+      loading: busy,
+      hasError: err,
+      onLoadMore: trigger,
+    } = loadStateRef.current;
+    if (!more || busy || err || !trigger) return;
+    trigger();
+  }, []);
+
+  useEffect(() => {
+    const root = wrapRef.current;
+    const sentinel = sentinelRef.current;
+    if (!root || !sentinel || !hasMore || !hasLoadHandler) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry?.isIntersecting) return;
+        if (root.scrollTop > 0 && root.scrollHeight > root.clientHeight) {
+          maybeLoadMore();
+        }
+      },
+      {
+        root,
+        rootMargin: "0px 0px 200px 0px",
+        threshold: 0,
+      },
+    );
+
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, hasLoadHandler, maybeLoadMore]);
+
+  const handleScroll = useCallback(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = el.scrollTop;
+
+    if (
+      el.scrollTop > prevTop &&
+      el.scrollHeight - el.scrollTop - el.clientHeight <= 200
+    ) {
+      maybeLoadMore();
+    }
+  }, [maybeLoadMore]);
+
   return (
-    <div className="results-table-wrap">
+    <div className="results-table-wrap" ref={wrapRef} onScroll={handleScroll}>
       <table className="results-table">
         <thead>
           <tr>
@@ -165,8 +238,11 @@ export default function ResultsTable({
       {loading && (
         <div className="loading-bar">
           <SpinnerIcon size={14} />
-          <span>Scanning ports…</span>
+          <span>{torrents.length > 0 ? "Loading more results…" : "Scanning ports…"}</span>
         </div>
+      )}
+      {hasMore && hasLoadHandler && (
+        <div ref={sentinelRef} className="scroll-sentinel" aria-hidden="true" />
       )}
     </div>
   );

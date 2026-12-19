@@ -18,6 +18,7 @@ const DEFAULT_BROWSER_SETTINGS: Settings = {
   hidden_sites: [],
   download_dir: "",
   download_tags: [],
+  minimize_to_tray: true,
 };
 
 export const api = {

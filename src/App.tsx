@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
 import type { BrowseCardIcon, DownloadTag, Settings, SortOrder, Torrent } from "./types";
 import { BROWSE_CARDS, SORT_NAMES } from "./types";
@@ -113,6 +114,8 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const toastTimer = useRef<number | undefined>(undefined);
   const suggTimer = useRef<number | undefined>(undefined);
+  const fetchingRef = useRef(false);
+  const activeSessionRef = useRef("");
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -133,6 +136,24 @@ export default function App() {
       .listSaved()
       .then(setSaved)
       .catch(() => undefined);
+  }, []);
+
+  // ---- System tray navigation events -------------------------------------
+  useEffect(() => {
+    const unlistenPromise = listen<string>("navigate", (event) => {
+      const target = event.payload;
+      if (
+        target === "search" ||
+        target === "saved" ||
+        target === "downloads" ||
+        target === "settings"
+      ) {
+        setView(target);
+      }
+    });
+    return () => {
+      unlistenPromise.then((unlisten) => unlisten()).catch(() => undefined);
+    };
   }, []);
 
   // ---- Lightweight badge polling for active downloads --------------------
@@ -241,6 +262,9 @@ export default function App() {
   // ---- Search ---------------------------------------------------------------
   const fetchPage = useCallback(
     async (state: ResultsState, page: number, append: boolean) => {
+      if (append && fetchingRef.current) return;
+      fetchingRef.current = true;
+      activeSessionRef.current = state.session;
       setResults((r) => ({ ...r, loading: true, error: null }));
       try {
         const adult = settings?.adult_results ?? false;
@@ -253,16 +277,39 @@ export default function App() {
                 page,
                 adult,
               );
-        setResults((r) => ({
-          ...r,
-          torrents: append ? [...r.torrents, ...reply.torrents] : reply.torrents,
-          page,
-          hasMore: reply.has_more,
-          loading: false,
-          error: null,
-        }));
+        if (activeSessionRef.current !== state.session) return;
+        setResults((r) => {
+          if (r.session !== state.session) return r;
+          if (!append) {
+            return {
+              ...r,
+              torrents: reply.torrents,
+              page,
+              hasMore: reply.has_more,
+              loading: false,
+              error: null,
+            };
+          }
+          const seen = new Set(r.torrents.map((t) => t.id).filter(Boolean));
+          const fresh = reply.torrents.filter((t) => !t.id || !seen.has(t.id));
+          return {
+            ...r,
+            torrents: [...r.torrents, ...fresh],
+            page,
+            hasMore: reply.has_more && fresh.length > 0,
+            loading: false,
+            error: null,
+          };
+        });
       } catch (e) {
-        setResults((r) => ({ ...r, loading: false, error: String(e) }));
+        if (activeSessionRef.current !== state.session) return;
+        setResults((r) =>
+          r.session === state.session ? { ...r, loading: false, error: String(e) } : r,
+        );
+      } finally {
+        if (activeSessionRef.current === state.session) {
+          fetchingRef.current = false;
+        }
       }
     },
     [settings],
@@ -321,25 +368,30 @@ export default function App() {
   );
 
   const returnHome = () => {
+    activeSessionRef.current = "";
+    fetchingRef.current = false;
     setView("search");
     setResults(INITIAL_RESULTS);
     setFilters(EMPTY_FILTERS);
     setQuery("");
   };
 
+  const resultsRef = useRef(results);
+  resultsRef.current = results;
+
   const loadMore = useCallback(() => {
-    if (results.loading || !results.hasMore) return;
-    fetchPage(results, results.page + 1, true);
-  }, [results, fetchPage]);
+    const r = resultsRef.current;
+    if (fetchingRef.current || r.loading || !r.hasMore) return;
+    fetchPage(r, r.page + 1, true);
+  }, [fetchPage]);
 
   // Auto-retry once back online.
-  const retryRef = useRef(results);
-  retryRef.current = results;
   useEffect(() => {
     if (online) {
-      const r = retryRef.current;
+      const r = resultsRef.current;
       if (r.error && !r.loading) {
-        fetchPage(r, r.page, r.page > 0);
+        const append = r.torrents.length > 0;
+        fetchPage(r, append ? r.page + 1 : 0, append);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -787,7 +839,10 @@ export default function App() {
                     <span>{results.error}</span>
                     <button
                       className="btn subtle"
-                      onClick={() => fetchPage(results, results.page, results.page > 0)}
+                      onClick={() => {
+                        const append = results.torrents.length > 0;
+                        fetchPage(results, append ? results.page + 1 : 0, append);
+                      }}
                     >
                       Retry
                     </button>
@@ -830,17 +885,15 @@ export default function App() {
                       copyingId={copyingId}
                       isSaved={(t) => savedIds.has(t.id)}
                       loading={results.loading}
+                      hasMore={results.hasMore}
+                      hasError={results.error !== null}
+                      onLoadMore={loadMore}
+                      resetScrollKey={results.session}
                     />
-                    {results.hasMore && (
+                    {results.hasMore && !results.loading && (
                       <div className="load-more-row">
-                        <button className="btn" onClick={loadMore} disabled={results.loading}>
-                          {results.loading ? (
-                            <>
-                              <SpinnerIcon size={14} /> Loading more…
-                            </>
-                          ) : (
-                            "Load more results"
-                          )}
+                        <button className="btn" onClick={loadMore}>
+                          Load more results
                         </button>
                       </div>
                     )}

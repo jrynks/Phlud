@@ -21,6 +21,22 @@ use crate::AppState;
 /// librqbit's sequential 0, 1, 2… IDs and well within JS safe integer range).
 const PENDING_ID_BASE: usize = 1_000_000;
 
+/// Aggregate transfer stats for the system tray indicator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransferSummary {
+    pub download_bps: u64,
+    pub upload_bps: u64,
+    pub downloading_count: usize,
+    pub seeding_count: usize,
+    pub paused_count: usize,
+}
+
+impl TransferSummary {
+    pub fn has_active(&self) -> bool {
+        self.downloading_count > 0 || self.seeding_count > 0
+    }
+}
+
 /// Serializable snapshot of one managed torrent.
 #[derive(Clone, Serialize)]
 pub struct DownloadInfo {
@@ -304,6 +320,102 @@ impl DownloadManager {
             .delete(librqbit::api::TorrentIdOrHash::Id(id), delete_files)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    /// Lightweight aggregate speed & state summary for the system tray.
+    /// Does not create a session if one has not started yet.
+    pub async fn transfer_summary(&self) -> TransferSummary {
+        let (mut summary, live_hashes) = if let Some(session) = self.session.lock().await.clone() {
+            session.with_torrents(|torrents| {
+                let mut summary = TransferSummary::default();
+                let mut live_hashes = std::collections::HashSet::new();
+                for (_, handle) in torrents {
+                    live_hashes.insert(handle.info_hash().as_string());
+                    let stats = handle.stats();
+                    match &stats.state {
+                        TorrentStatsState::Live => {
+                            if stats.finished {
+                                summary.seeding_count += 1;
+                            } else {
+                                summary.downloading_count += 1;
+                            }
+                            if let Some(live) = &stats.live {
+                                summary.download_bps = summary
+                                    .download_bps
+                                    .saturating_add(live.download_speed.as_bytes());
+                                summary.upload_bps = summary
+                                    .upload_bps
+                                    .saturating_add(live.upload_speed.as_bytes());
+                            }
+                        }
+                        TorrentStatsState::Initializing { paused: false } => {
+                            summary.downloading_count += 1;
+                        }
+                        TorrentStatsState::Paused
+                        | TorrentStatsState::Initializing { paused: true } => {
+                            summary.paused_count += 1;
+                        }
+                        TorrentStatsState::Error => {}
+                    }
+                }
+                (summary, live_hashes)
+            })
+        } else {
+            (TransferSummary::default(), std::collections::HashSet::new())
+        };
+
+        let pending = self.pending.lock().unwrap();
+        for p in pending.iter() {
+            if p.error.is_none() && !live_hashes.contains(&p.info_hash) {
+                summary.downloading_count += 1;
+            }
+        }
+
+        summary
+    }
+
+    /// Pause every currently running torrent.
+    pub async fn pause_all(&self) {
+        let Some(session) = self.session.lock().await.clone() else {
+            return;
+        };
+        let handles: Vec<Arc<ManagedTorrent>> = session.with_torrents(|torrents| {
+            torrents
+                .filter(|(_, h)| {
+                    let s = h.stats();
+                    matches!(
+                        s.state,
+                        TorrentStatsState::Live | TorrentStatsState::Initializing { paused: false }
+                    )
+                })
+                .map(|(_, h)| Arc::clone(h))
+                .collect()
+        });
+        for h in handles {
+            let _ = session.pause(&h).await;
+        }
+    }
+
+    /// Resume every currently paused torrent.
+    pub async fn resume_all(&self) {
+        let Some(session) = self.session.lock().await.clone() else {
+            return;
+        };
+        let handles: Vec<Arc<ManagedTorrent>> = session.with_torrents(|torrents| {
+            torrents
+                .filter(|(_, h)| {
+                    let s = h.stats();
+                    matches!(
+                        s.state,
+                        TorrentStatsState::Paused | TorrentStatsState::Initializing { paused: true }
+                    )
+                })
+                .map(|(_, h)| Arc::clone(h))
+                .collect()
+        });
+        for h in handles {
+            let _ = session.unpause(&h).await;
+        }
     }
 }
 

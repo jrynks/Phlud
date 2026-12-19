@@ -65,6 +65,8 @@ pub struct Settings {
     pub download_dir: String,
     /// Named download destinations; picking a tag files the download under it.
     pub download_tags: Vec<DownloadTag>,
+    /// Keep Tortuga running in the system tray when the window is closed.
+    pub minimize_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -83,6 +85,7 @@ impl Default for Settings {
             hidden_sites: Vec::new(),
             download_dir: String::new(),
             download_tags: Vec::new(),
+            minimize_to_tray: true,
         }
     }
 }

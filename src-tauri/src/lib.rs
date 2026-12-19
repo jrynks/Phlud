@@ -9,10 +9,12 @@ pub mod downloads;
 pub mod models;
 pub mod protocol;
 pub mod store;
+pub mod tray;
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use tauri::State;
+use tauri::{Manager, State, WindowEvent};
 
 use client::HttpClient;
 use models::{Settings, Torrent};
@@ -249,7 +251,14 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .setup(move |_app| {
+        .manage(AppState {
+            http,
+            settings: Mutex::new(settings),
+            saved: Mutex::new(saved),
+            downloads: downloads_mgr,
+        })
+        .setup(move |app| {
+            tray::setup(app)?;
             // Warm up librqbit (DHT + persisted downloads) in the background so
             // magnet resolution is ready as soon as the user clicks download.
             tauri::async_runtime::spawn(async move {
@@ -259,11 +268,27 @@ pub fn run() {
             });
             Ok(())
         })
-        .manage(AppState {
-            http,
-            settings: Mutex::new(settings),
-            saved: Mutex::new(saved),
-            downloads: downloads_mgr,
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() != "main" {
+                    return;
+                }
+                let app = window.app_handle();
+                let quitting = app
+                    .try_state::<tray::TrayState>()
+                    .map(|t| t.quitting.load(Ordering::SeqCst))
+                    .unwrap_or(false);
+                let minimize_to_tray = app
+                    .state::<AppState>()
+                    .settings
+                    .lock()
+                    .unwrap()
+                    .minimize_to_tray;
+                if !quitting && minimize_to_tray {
+                    api.prevent_close();
+                    tray::hide_main_window(app);
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             new_session,
@@ -289,6 +314,16 @@ pub fn run() {
             downloads::list_network_folders,
             downloads::connect_smb_share,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app_handle, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } = _event
+            {
+                tray::show_main_window(_app_handle);
+            }
+        });
 }
