@@ -29,6 +29,8 @@ pub struct TransferSummary {
     pub downloading_count: usize,
     pub seeding_count: usize,
     pub paused_count: usize,
+    /// Managed (non-pending) active torrents that can actually be paused.
+    pub active_managed_count: usize,
 }
 
 impl TransferSummary {
@@ -92,6 +94,28 @@ fn pending_snapshot(p: &PendingDownload) -> DownloadInfo {
     }
 }
 
+/// Unescape octal sequences (`\040`, `\011`, `\012`, `\134`) from `/proc/mounts`.
+#[cfg(target_os = "linux")]
+fn unescape_proc_mount(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let oct = &bytes[i + 1..i + 4];
+            if oct.iter().all(|b| (b'0'..=b'7').contains(b)) {
+                let val = (oct[0] - b'0') * 64 + (oct[1] - b'0') * 8 + (oct[2] - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 /// Fail fast if the chosen output folder points into an unmounted tortuga share
 /// or cannot be created/accessed.
 fn validate_output_folder(output_folder: Option<&str>) -> Result<(), String> {
@@ -100,15 +124,21 @@ fn validate_output_folder(output_folder: Option<&str>) -> Result<(), String> {
     };
     #[cfg(target_os = "linux")]
     {
-        if let Some(idx) = folder.find("/tortuga-shares/") {
-            let after = &folder[idx + "/tortuga-shares/".len()..];
-            if let Some(share_dir) = after.split('/').next().filter(|s| !s.is_empty()) {
-                let mount_point = format!("{}/tortuga-shares/{share_dir}", &folder[..idx]);
+        let mut prefix = std::path::PathBuf::new();
+        let mut saw_shares = false;
+        for comp in std::path::Path::new(folder).components() {
+            prefix.push(comp);
+            if saw_shares {
+                let mount_point = prefix.display().to_string();
                 if !is_mounted(&mount_point) {
                     return Err(format!(
                         "Network share is not mounted ({mount_point}) — reconnect it in Settings → Downloads"
                     ));
                 }
+                break;
+            }
+            if comp.as_os_str() == "tortuga-shares" {
+                saw_shares = true;
             }
         }
     }
@@ -222,6 +252,7 @@ impl DownloadManager {
         // responds immediately even when peers/DHT are slow or unreachable.
         let mgr = Arc::clone(self);
         let join = tokio::spawn(async move {
+            let mut added_id: Option<usize> = None;
             let result: Result<(), String> = async {
                 let session = mgr.ensure_session(&default_dir, &state_dir).await?;
                 if session
@@ -235,23 +266,43 @@ impl DownloadManager {
                     overwrite: true,
                     ..Default::default()
                 };
-                session
+                let resp = session
                     .add_torrent(AddTorrent::from_url(&magnet), Some(opts))
                     .await
                     .map_err(|e| format!("could not add torrent: {e}"))?;
+                added_id = resp.into_handle().map(|h| h.id());
                 Ok(())
             }
             .await;
 
-            let mut pending = mgr.pending.lock().unwrap();
-            match result {
-                Ok(()) => {
-                    pending.retain(|p| p.id != pending_id);
+            let still_pending = {
+                let mut pending = mgr.pending.lock().unwrap();
+                match result {
+                    Ok(()) => {
+                        let existed = pending.iter().any(|p| p.id == pending_id);
+                        pending.retain(|p| p.id != pending_id);
+                        existed
+                    }
+                    Err(err) => {
+                        if let Some(p) = pending.iter_mut().find(|p| p.id == pending_id) {
+                            p.error = Some(err);
+                            p.abort = None;
+                            true
+                        } else {
+                            false
+                        }
+                    }
                 }
-                Err(err) => {
-                    if let Some(p) = pending.iter_mut().find(|p| p.id == pending_id) {
-                        p.error = Some(err);
-                        p.abort = None;
+            };
+
+            // If the user cancelled while add_torrent was in flight, avoid leaving
+            // an orphaned download running inside librqbit.
+            if !still_pending {
+                if let Some(id) = added_id {
+                    if let Some(session) = mgr.session.lock().await.clone() {
+                        let _ = session
+                            .delete(librqbit::api::TorrentIdOrHash::Id(id), false)
+                            .await;
                     }
                 }
             }
@@ -334,6 +385,7 @@ impl DownloadManager {
                     let stats = handle.stats();
                     match &stats.state {
                         TorrentStatsState::Live => {
+                            summary.active_managed_count += 1;
                             if stats.finished {
                                 summary.seeding_count += 1;
                             } else {
@@ -349,6 +401,7 @@ impl DownloadManager {
                             }
                         }
                         TorrentStatsState::Initializing { paused: false } => {
+                            summary.active_managed_count += 1;
                             summary.downloading_count += 1;
                         }
                         TorrentStatsState::Paused
@@ -454,7 +507,7 @@ fn snapshot(id: usize, mt: &ManagedTorrent) -> DownloadInfo {
         None => (0, 0, None),
     };
     let progress = if stats.total_bytes > 0 {
-        stats.progress_bytes as f64 / stats.total_bytes as f64
+        (stats.progress_bytes as f64 / stats.total_bytes as f64).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -573,7 +626,15 @@ pub async fn remove_download(
 /// Reveal a path (folder or file) in the system file manager.
 #[tauri::command]
 pub fn reveal_path(path: String) -> Result<(), String> {
-    open::that(&path).map(|_| ()).map_err(|e| e.to_string())
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("empty path".to_string());
+    }
+    let p = std::path::Path::new(trimmed);
+    if !p.exists() {
+        return Err(format!("path does not exist: {trimmed}"));
+    }
+    open::that(p).map(|_| ()).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -608,15 +669,20 @@ fn push_unique(
     });
 }
 
-fn run_capture(program: &str, args: &[&str], timeout_secs: u64) -> Option<String> {
-    let output = std::process::Command::new(program)
-        .args(args)
-        .output()
+async fn run_capture_async(program: &str, args: &[&str], timeout_secs: u64) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let fut = cmd.output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), fut)
+        .await
+        .ok()?
         .ok()?;
     if !output.status.success() && output.stdout.is_empty() {
         return None;
     }
-    let _ = timeout_secs; // commands are expected to finish quickly on their own
     Some(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
@@ -691,8 +757,12 @@ fn collect_kio(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::HashSe
 /// Discover SMB servers on the LAN via mDNS (avahi) and list their shares.
 /// Shares that reject anonymous enumeration are offered as connect targets.
 #[cfg(target_os = "linux")]
-fn collect_smb_servers(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::HashSet<String>) {
-    let Some(browse) = run_capture("avahi-browse", &["-r", "-p", "-t", "_smb._tcp"], 8) else {
+async fn collect_smb_servers(
+    out: &mut Vec<NetworkFolder>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    let Some(browse) = run_capture_async("avahi-browse", &["-r", "-p", "-t", "_smb._tcp"], 8).await
+    else {
         return;
     };
     let mut servers: Vec<String> = Vec::new();
@@ -701,21 +771,22 @@ fn collect_smb_servers(out: &mut Vec<NetworkFolder>, seen: &mut std::collections
         let cols: Vec<&str> = line.split(';').collect();
         if cols.len() >= 8 && cols[0] == "=" {
             let host = cols[6];
-            if !host.is_empty() && !servers.iter().any(|s| s == host) {
+            if is_safe_smb_host(host) && !servers.iter().any(|s| s == host) {
                 servers.push(host.to_string());
             }
         }
     }
     for server in servers {
         let mut listed = false;
-        if let Some(list) = run_capture("smbclient", &["-N", "-L", &format!("//{server}")], 8) {
+        let target = format!("//{server}");
+        if let Some(list) = run_capture_async("smbclient", &["-N", "-L", &target], 6).await {
             for line in list.lines() {
                 // Share lines: "\tSHARE      Disk        ..." (tab-indented, type in col 2)
                 if let Some(rest) = line.strip_prefix('\t') {
                     let cols: Vec<&str> = rest.split_whitespace().collect();
                     if cols.len() >= 2 && cols[1] == "Disk" {
                         let share = cols[0];
-                        if share.starts_with('$') || share.is_empty() {
+                        if share.starts_with('$') || !is_safe_smb_share(share) {
                             continue;
                         }
                         push_unique(
@@ -757,20 +828,16 @@ fn collect_mounts(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::Has
         if cols.len() < 3 {
             continue;
         }
-        let (source, path, fstype) = (cols[0], cols[1], cols[2]);
+        let source = unescape_proc_mount(cols[0]);
+        let path = unescape_proc_mount(cols[1]);
+        let fstype = cols[2];
         if !NET_TYPES.contains(&fstype) {
             continue;
         }
-        if !std::path::Path::new(path).is_dir() {
+        if !std::path::Path::new(&path).is_dir() {
             continue;
         }
-        push_unique(
-            out,
-            seen,
-            format!("{source} ({fstype})"),
-            path.to_string(),
-            "mount",
-        );
+        push_unique(out, seen, format!("{source} ({fstype})"), path, "mount");
     }
 }
 
@@ -831,7 +898,7 @@ fn collect_mounts(out: &mut Vec<NetworkFolder>, seen: &mut std::collections::Has
 
 /// List network folders currently reachable on this machine.
 #[tauri::command]
-pub fn list_network_folders() -> Vec<NetworkFolder> {
+pub async fn list_network_folders() -> Vec<NetworkFolder> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     #[cfg(target_os = "linux")]
@@ -839,7 +906,7 @@ pub fn list_network_folders() -> Vec<NetworkFolder> {
         collect_gvfs(&mut out, &mut seen);
         collect_kio(&mut out, &mut seen);
         collect_mounts(&mut out, &mut seen);
-        collect_smb_servers(&mut out, &mut seen);
+        collect_smb_servers(&mut out, &mut seen).await;
     }
     #[cfg(target_os = "macos")]
     collect_mounts(&mut out, &mut seen);
@@ -849,13 +916,97 @@ pub fn list_network_folders() -> Vec<NetworkFolder> {
     out
 }
 
-/// Parse "smb://host/share/subpath" into (host, Option<share>, Option<subpath>).
+fn is_safe_smb_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && !host.contains("..")
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']' | '_'))
+}
+
+fn is_safe_smb_share(share: &str) -> bool {
+    !share.is_empty()
+        && !share.starts_with('-')
+        && share != "."
+        && share != ".."
+        && !share
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ',' | '\0' | '\r' | '\n'))
+        && !share.chars().any(|c| c.is_control())
+}
+
+fn validate_smb_subpath(sub: &str) -> Result<PathBuf, String> {
+    if sub.contains('\0') {
+        return Err("invalid subfolder path".to_string());
+    }
+    let mut clean = PathBuf::new();
+    for comp in std::path::Path::new(sub).components() {
+        match comp {
+            std::path::Component::Normal(part) => clean.push(part),
+            std::path::Component::CurDir => {}
+            _ => return Err(format!("invalid subfolder path: {sub}")),
+        }
+    }
+    Ok(clean)
+}
+
+/// Temporary `0600` credentials file for `mount.cifs` so passwords never appear
+/// in process arguments (`/proc/<pid>/cmdline`) and commas cannot inject mount options.
+#[cfg(target_os = "linux")]
+struct CifsCredsFile(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl CifsCredsFile {
+    fn create(base_dir: &std::path::Path, user: &str, pass: &str) -> Result<Self, String> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        if user.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+            || pass.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+        {
+            return Err("username and password cannot contain newlines or null bytes".to_string());
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = base_dir.join(format!(".cifs-creds-{}-{nanos}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("could not create temporary credentials file: {e}"))?;
+        let content = format!("username={user}\npassword={pass}\n");
+        if let Err(e) = file.write_all(content.as_bytes()) {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("could not write temporary credentials file: {e}"));
+        }
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CifsCredsFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Parse "smb://host/share/subpath" (or "\\\\host\\share\\subpath") into
+/// (host, Option<share>, Option<subpath>).
 fn parse_smb_url(url: &str) -> (String, Option<String>, Option<String>) {
-    let mut rest = url.trim();
+    let normalized = url.trim().replace('\\', "/");
+    let mut rest = normalized.as_str();
     while let Some(stripped) = rest.strip_prefix("smb://") {
         rest = stripped; // tolerate repeated smb:// prefixes
     }
-    let rest = rest.trim_end_matches('/');
+    let rest = rest.trim_start_matches('/').trim_end_matches('/');
     let mut parts = rest.splitn(2, '/');
     let host = parts.next().unwrap_or("").to_string();
     let share = parts
@@ -866,7 +1017,13 @@ fn parse_smb_url(url: &str) -> (String, Option<String>, Option<String>) {
         Some(s) => {
             let mut it = s.splitn(2, '/');
             let share = it.next().unwrap_or("").to_string();
-            (if share.is_empty() { None } else { Some(share) }, it.next().filter(|p| !p.is_empty()).map(|p| p.to_string()))
+            (
+                if share.is_empty() { None } else { Some(share) },
+                it.next()
+                    .map(|p| p.trim_start_matches('/').trim_end_matches('/'))
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.to_string()),
+            )
         }
         None => (None, None),
     };
@@ -891,11 +1048,16 @@ fn runtime_uid_gid() -> (String, String, Option<std::path::PathBuf>) {
 }
 
 /// True when `path` currently appears in /proc/mounts.
+#[cfg(target_os = "linux")]
 fn is_mounted(path: &str) -> bool {
     std::fs::read_to_string("/proc/mounts")
         .map(|m| {
             m.lines().any(|line| {
-                line.split_whitespace().nth(1) == Some(path)
+                line.split_whitespace()
+                    .nth(1)
+                    .map(unescape_proc_mount)
+                    .as_deref()
+                    == Some(path)
             })
         })
         .unwrap_or(false)
@@ -914,13 +1076,24 @@ pub async fn connect_smb_share(
     let url = url.trim().trim_end_matches('/');
     let url = if url.contains("://") {
         url.to_string()
+    } else if url.starts_with("\\\\") {
+        format!("smb://{}", url.trim_start_matches('\\').replace('\\', "/"))
     } else {
         format!("smb://{url}")
     };
     let (host, share, subpath) = parse_smb_url(&url);
-    if host.is_empty() {
-        return Err("missing host in smb URL".to_string());
+    if !is_safe_smb_host(&host) {
+        return Err("invalid or missing host in smb URL".to_string());
     }
+    if let Some(s) = share.as_deref() {
+        if !is_safe_smb_share(s) {
+            return Err(format!("invalid share name: {s}"));
+        }
+    }
+    let clean_subpath = match subpath.as_deref() {
+        Some(sub) => Some(validate_smb_subpath(sub)?),
+        None => None,
+    };
     #[cfg(target_os = "linux")]
     {
         // With credentials and a concrete share, do a direct CIFS mount via
@@ -938,20 +1111,32 @@ pub async fn connect_smb_share(
                 let point_str = point.display().to_string();
                 if !is_mounted(&point_str) {
                     std::fs::create_dir_all(&point).ok();
+                    let creds = CifsCredsFile::create(&base, user, pass)?;
+                    let creds_path = creds.path().display().to_string();
+                    if creds_path.contains(',') {
+                        return Err("invalid runtime directory path".to_string());
+                    }
                     let opts = format!(
-                        "username={user},password={pass},uid={uid},gid={gid},file_mode=0664,dir_mode=0775,nofail"
+                        "credentials={creds_path},uid={uid},gid={gid},file_mode=0664,dir_mode=0775,nofail"
                     );
-                    let out = tokio::process::Command::new("pkexec")
-                        .args([
-                            "/sbin/mount.cifs",
-                            &format!("//{host}/{share}"),
-                            &point_str,
-                            "-o",
-                            &opts,
-                        ])
-                        .output()
-                        .await
-                        .map_err(|e| format!("pkexec failed: {e}"))?;
+                    let mut cmd = tokio::process::Command::new("pkexec");
+                    cmd.args([
+                        "/sbin/mount.cifs",
+                        &format!("//{host}/{share}"),
+                        &point_str,
+                        "-o",
+                        &opts,
+                    ])
+                    .kill_on_drop(true);
+                    let out = tokio::time::timeout(
+                        std::time::Duration::from_secs(60),
+                        cmd.output(),
+                    )
+                    .await
+                    .map_err(|_| "mount timed out".to_string())?
+                    .map_err(|e| format!("pkexec failed: {e}"))?;
+                    // Drop credentials file right away before inspecting errors.
+                    drop(creds);
                     if !out.status.success() || !is_mounted(&point_str) {
                         let stderr =
                             String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -963,40 +1148,44 @@ pub async fn connect_smb_share(
                     }
                 }
                 // Optional subfolder inside the share (e.g. Videos/Downloads).
-                let target = match subpath.as_deref() {
-                    Some(sub) => {
+                let target = match clean_subpath.as_ref() {
+                    Some(sub) if !sub.as_os_str().is_empty() => {
                         let target = point.join(sub);
                         std::fs::create_dir_all(&target)
-                            .map_err(|e| format!("could not create {sub}: {e}"))?;
+                            .map_err(|e| format!("could not create {}: {e}", sub.display()))?;
                         target
                     }
-                    None => point.clone(),
+                    _ => point.clone(),
                 };
                 return Ok(target.display().to_string());
             }
         }
         // No credentials: let the desktop handle it (gvfs credentials dialog).
-        let _ = tokio::process::Command::new("gio")
-            .arg("mount")
-            .arg(&url)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new("gio")
+                .arg("mount")
+                .arg(&url)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
         // Find the mount point gvfs created for this server.
-        let listing = tokio::process::Command::new("gio")
-            .args(["mount", "-l"])
-            .output()
-            .await
-            .map_err(|e| e.to_string())?;
+        let listing = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::process::Command::new("gio")
+                .args(["mount", "-l"])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| "gio mount listing timed out".to_string())?
+        .map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&listing.stdout).to_string();
         // Match the host part of the URL against a gvfs smb-share mount.
-        let host = url
-            .trim_start_matches("smb://")
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .to_lowercase();
+        let host_lc = host.to_lowercase();
         for line in text.lines() {
             let Some(point) = line.trim().strip_prefix("Mount point:") else {
                 continue;
@@ -1009,7 +1198,7 @@ pub async fn connect_smb_share(
                     .and_then(|r| r.split(',').next())
                     .unwrap_or("")
                     .to_lowercase();
-                if point_host.is_empty() || point_host == host {
+                if point_host.is_empty() || point_host == host_lc {
                     return Ok(point.to_string());
                 }
             }
@@ -1170,6 +1359,70 @@ mod tests {
             .err()
             .expect("unmounted share must fail fast");
         assert!(err.contains("not mounted"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_smb_url_handles_smb_and_unc_paths() {
+        assert_eq!(
+            parse_smb_url("smb://smb://nas.local/Media/Movies/"),
+            (
+                "nas.local".to_string(),
+                Some("Media".to_string()),
+                Some("Movies".to_string())
+            )
+        );
+        assert_eq!(
+            parse_smb_url(r"\\192.168.1.5\Downloads\Linux"),
+            (
+                "192.168.1.5".to_string(),
+                Some("Downloads".to_string()),
+                Some("Linux".to_string())
+            )
+        );
+        assert_eq!(parse_smb_url("smb://nas.local"), ("nas.local".to_string(), None, None));
+    }
+
+    #[test]
+    fn smb_validation_blocks_injection_and_traversal() {
+        assert!(!is_safe_smb_host("-evil"));
+        assert!(!is_safe_smb_host("nas,ro"));
+        assert!(!is_safe_smb_host("nas/../x"));
+        assert!(is_safe_smb_host("192.168.1.10"));
+        assert!(is_safe_smb_host("nas.local"));
+
+        assert!(!is_safe_smb_share("media,exec"));
+        assert!(!is_safe_smb_share(".."));
+        assert!(!is_safe_smb_share("-share"));
+        assert!(is_safe_smb_share("Media"));
+
+        assert!(validate_smb_subpath("Movies/2026").is_ok());
+        assert!(validate_smb_subpath("../escape").is_err());
+        assert!(validate_smb_subpath("/etc/passwd").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unescape_proc_mount_decodes_octal_escapes() {
+        assert_eq!(unescape_proc_mount(r"/mnt/My\040NAS\134Dir"), r"/mnt/My NAS\Dir");
+        assert_eq!(unescape_proc_mount("/mnt/plain"), "/mnt/plain");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cifs_creds_file_rejects_newlines_and_cleans_up() {
+        let (tmp, _, _) = temp_dirs("creds");
+        assert!(CifsCredsFile::create(&tmp, "alice\nexec", "pw").is_err());
+        assert!(CifsCredsFile::create(&tmp, "alice", "p\rw").is_err());
+
+        let path = {
+            let f = CifsCredsFile::create(&tmp, "alice", "pa,ss=1").unwrap();
+            let p = f.path().to_path_buf();
+            let contents = std::fs::read_to_string(&p).unwrap();
+            assert_eq!(contents, "username=alice\npassword=pa,ss=1\n");
+            p
+        };
+        assert!(!path.exists(), "credentials file must be deleted on drop");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

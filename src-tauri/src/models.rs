@@ -37,7 +37,7 @@ pub struct DownloadTag {
 /// Note: the original app's paywall/account/license/trial keys are intentionally
 /// absent — Tortuga is fully open, unlimited, and account-free.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Settings {
     /// Cached service token (rotated automatically when stale).
     pub token: String,

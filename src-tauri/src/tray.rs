@@ -122,7 +122,13 @@ fn format_tray_title(s: &TransferSummary) -> String {
         ),
         (true, false) => format!("↓ {}", format_speed_compact(s.download_bps)),
         (false, true) => format!("↑ {}", format_speed_compact(s.upload_bps)),
-        (false, false) => String::new(),
+        (false, false) => {
+            if cfg!(target_os = "macos") {
+                String::new()
+            } else {
+                "Tortuga".to_string()
+            }
+        }
     }
 }
 
@@ -287,7 +293,7 @@ pub fn setup(app: &tauri::App<Wry>) -> tauri::Result<()> {
                 let downloads = Arc::clone(&app.state::<AppState>().downloads);
                 tauri::async_runtime::spawn(async move {
                     let summary = downloads.transfer_summary().await;
-                    if summary.has_active() {
+                    if summary.active_managed_count > 0 {
                         downloads.pause_all().await;
                     } else if summary.paused_count > 0 {
                         downloads.resume_all().await;
@@ -387,7 +393,7 @@ pub fn setup(app: &tauri::App<Wry>) -> tauri::Result<()> {
                 last_title = title;
             }
 
-            let (pause_label, pause_enabled) = if summary.has_active() {
+            let (pause_label, pause_enabled) = if summary.active_managed_count > 0 {
                 ("Pause All Transfers".to_string(), true)
             } else if summary.paused_count > 0 {
                 ("Resume All Transfers".to_string(), true)

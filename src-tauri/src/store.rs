@@ -55,9 +55,20 @@ pub fn save_saved(list: &[Torrent]) -> Result<(), String> {
 }
 
 fn write_atomic<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{}-{seq}.tmp", std::process::id()));
     let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
     fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
     Ok(())
 }

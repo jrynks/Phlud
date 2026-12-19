@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { DownloadInfo } from "../types";
 import { formatBytes } from "../format";
@@ -39,10 +39,15 @@ const STATE_LABEL: Record<DownloadInfo["state"], string> = {
 export default function DownloadsView({ onToast, onActiveCountChange, onExplore }: Props) {
   const [downloads, setDownloads] = useState<DownloadInfo[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const aliveRef = useRef(true);
+  const inFlightRef = useRef(false);
 
   const refresh = useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     try {
       const list = await api.listDownloads();
+      if (!aliveRef.current) return;
       setDownloads(list);
       setLoaded(true);
       if (onActiveCountChange) {
@@ -52,14 +57,20 @@ export default function DownloadsView({ onToast, onActiveCountChange, onExplore 
         onActiveCountChange(active);
       }
     } catch {
-      setLoaded(true);
+      if (aliveRef.current) setLoaded(true);
+    } finally {
+      inFlightRef.current = false;
     }
   }, [onActiveCountChange]);
 
   useEffect(() => {
+    aliveRef.current = true;
     refresh();
     const timer = window.setInterval(refresh, 2000);
-    return () => window.clearInterval(timer);
+    return () => {
+      aliveRef.current = false;
+      window.clearInterval(timer);
+    };
   }, [refresh]);
 
   const totals = useMemo(() => {

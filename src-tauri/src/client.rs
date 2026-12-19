@@ -7,6 +7,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::sleep;
 
 use crate::protocol::{self, HOME_URL, USER_AGENT};
@@ -18,6 +19,8 @@ const MAX_RETRIES: u32 = 3;
 pub struct HttpClient {
     inner: reqwest::Client,
     token: Mutex<String>,
+    /// Serializes token bootstrap/rotation to avoid thundering-herd refetches.
+    refresh_lock: AsyncMutex<()>,
 }
 
 impl HttpClient {
@@ -30,6 +33,7 @@ impl HttpClient {
         Self {
             inner,
             token: Mutex::new(String::new()),
+            refresh_lock: AsyncMutex::new(()),
         }
     }
 
@@ -77,6 +81,21 @@ impl HttpClient {
         if !cached.is_empty() {
             return Ok(cached);
         }
+        self.refresh_token_singleflight("", on_token).await
+    }
+
+    /// Refresh the token under `refresh_lock`. If another caller already rotated
+    /// the token away from `stale_token`, reuse the new token instead of refetching.
+    async fn refresh_token_singleflight(
+        &self,
+        stale_token: &str,
+        on_token: &(dyn Fn(&str) + Send + Sync),
+    ) -> Result<String, String> {
+        let _guard = self.refresh_lock.lock().await;
+        let current = self.cached_token();
+        if !current.is_empty() && current != stale_token {
+            return Ok(current);
+        }
         self.fetch_token(on_token).await
     }
 
@@ -105,10 +124,10 @@ impl HttpClient {
         if looks_like_json(&body) {
             return Ok(body);
         }
-        // Token likely stale: re-bootstrap once and retry.
-        self.set_token("");
-        let token = self.fetch_token(on_token).await?;
-        let url = url_fn(&token);
+        // Token likely stale: re-bootstrap once (without clearing cached token on
+        // transient network failures) and retry.
+        let new_token = self.refresh_token_singleflight(&token, on_token).await?;
+        let url = url_fn(&new_token);
         let body = self.get(&url).await?;
         if looks_like_json(&body) {
             return Ok(body);

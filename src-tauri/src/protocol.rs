@@ -218,7 +218,7 @@ pub fn parse_size(s: &str) -> i64 {
         return -1;
     };
     let num: f64 = caps[1].replace(',', "").parse().unwrap_or(f64::NAN);
-    if num.is_nan() {
+    if !num.is_finite() || num < 0.0 {
         return -1;
     }
     let unit = match caps[2].to_ascii_lowercase().as_str() {
@@ -229,7 +229,7 @@ pub fn parse_size(s: &str) -> i64 {
         _ => 0,
     };
     let bytes = num * (1024f64.powi(unit));
-    if bytes < 0.0 {
+    if !bytes.is_finite() || bytes < 0.0 || bytes > i64::MAX as f64 {
         -1
     } else {
         bytes as i64
@@ -246,7 +246,7 @@ pub fn parse_age(s: &str) -> i64 {
         "a" | "an" => 1.0,
         _ => count_text.parse().unwrap_or(-1.0),
     };
-    if count < 0.0 {
+    if !count.is_finite() || count < 0.0 {
         return -1;
     }
     let minutes = match caps[2].to_ascii_lowercase().as_str() {
@@ -259,7 +259,12 @@ pub fn parse_age(s: &str) -> i64 {
         "year" => 525600,
         _ => return -1,
     };
-    (count * minutes as f64) as i64
+    let total = count * minutes as f64;
+    if !total.is_finite() || total < 0.0 || total > i64::MAX as f64 {
+        -1
+    } else {
+        total as i64
+    }
 }
 
 /// Stable dedupe id: uppercase BTIH from the magnet, else the page URL.
@@ -291,7 +296,7 @@ pub fn extract_magnet(body: &str) -> Option<String> {
     }
     magnet_re()
         .find(trimmed)
-        .map(|m| m.as_str().to_string())
+        .map(|m| m.as_str().replace("&amp;", "&"))
 }
 
 /// Parse a search-results JSON response (array of objects) into kept torrents.
@@ -332,11 +337,20 @@ pub fn parse_results(body: &str) -> Result<Vec<Torrent>, String> {
             .map(parse_age)
             .unwrap_or(-1);
         let id = torrent_id(&magnet, page);
+        let parse_count = |key: &str| -> i32 {
+            item.get(key)
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                })
+                .map(|n| n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+                .unwrap_or(-1)
+        };
         out.push(Torrent {
             name,
             size,
-            seeders: item.get("seeder").and_then(|v| v.as_i64()).unwrap_or(-1) as i32,
-            leechers: item.get("leecher").and_then(|v| v.as_i64()).unwrap_or(-1) as i32,
+            seeders: parse_count("seeder"),
+            leechers: parse_count("leecher"),
             age,
             site: item.get("site").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             kind: item.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -348,4 +362,36 @@ pub fn parse_results(body: &str) -> Result<Vec<Torrent>, String> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_size_handles_valid_and_overflow_inputs() {
+        assert_eq!(parse_size("1.5 GiB"), 1610612736);
+        assert_eq!(parse_size("1,024 KB"), 1024 * 1024);
+        assert_eq!(parse_size("999999999999999999 TiB"), -1);
+        assert_eq!(parse_size("unknown"), -1);
+    }
+
+    #[test]
+    fn extract_magnet_unescapes_html_entities() {
+        let html = r#"<a href="magnet:?xt=urn:btih:ABCD&amp;dn=Test">Magnet</a>"#;
+        assert_eq!(
+            extract_magnet(html).as_deref(),
+            Some("magnet:?xt=urn:btih:ABCD&dn=Test")
+        );
+        assert_eq!(extract_magnet(r#"{"url":"null"}"#), None);
+    }
+
+    #[test]
+    fn parse_results_handles_string_and_clamped_counts() {
+        let json = r#"[{"name":"ISO","url":"https://example.com/1","seeder":"42","leecher":999999999999}]"#;
+        let parsed = parse_results(json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].seeders, 42);
+        assert_eq!(parsed[0].leechers, i32::MAX);
+    }
 }

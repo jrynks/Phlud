@@ -26,24 +26,36 @@ export default function NetworkFolderModal({ title, onPick, onClose }: Props) {
   const [pass, setPass] = useState("");
 
   useEffect(() => {
+    let alive = true;
     api
       .listNetworkFolders()
-      .then(setFolders)
-      .catch(() => setFolders([]));
+      .then((list) => {
+        if (alive) setFolders(list);
+      })
+      .catch(() => {
+        if (alive) setFolders([]);
+      });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   const connect = async (url: string, withCreds = false) => {
-    setConnecting(url);
+    const cleanUrl = url.trim();
+    if (!cleanUrl) return;
+    setConnecting(cleanUrl);
     setError(null);
     try {
       const path = await api.connectSmbShare(
-        url,
+        cleanUrl,
         withCreds ? user : undefined,
         withCreds ? pass : undefined,
       );
       onPick(path);
     } catch (e) {
       setError(String(e));
+      // Prefill the target URL so Sign in works even after clicking a list item.
+      setManual((prev) => prev.trim() || cleanUrl);
       // Any failure usually means the server needs a login; offer creds.
       setShowCreds(true);
     } finally {

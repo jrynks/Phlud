@@ -116,6 +116,7 @@ async fn suggestions(
     hl: Option<String>,
 ) -> Result<Vec<String>, String> {
     let hl = hl.unwrap_or_else(|| "en".to_string());
+    let hl = percent_encoding::utf8_percent_encode(&hl, percent_encoding::NON_ALPHANUMERIC);
     let q = percent_encoding::utf8_percent_encode(&query, percent_encoding::NON_ALPHANUMERIC);
     let url = format!(
         "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl={hl}&q={q}"
@@ -157,10 +158,21 @@ async fn fetch_magnet(
     protocol::extract_magnet(&body).ok_or_else(|| "no magnet link in response".to_string())
 }
 
-/// Open a URL (magnet or http) with the OS default handler.
+/// Validate that a URL uses an allowed external scheme before opening it.
+fn is_allowed_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("magnet:?")
+}
+
+/// Open a URL (magnet or http/https) with the OS default handler.
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    open::that(&url).map(|_| ()).map_err(|e| e.to_string())
+    let trimmed = url.trim();
+    if !is_allowed_external_url(trimmed) {
+        return Err("unsupported URL scheme".to_string());
+    }
+    open::that(trimmed).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Copy text to the system clipboard.
@@ -178,13 +190,16 @@ fn get_settings(app: State<'_, AppState>) -> Settings {
 }
 
 #[tauri::command]
-fn set_settings(app: State<'_, AppState>, settings: Settings) -> Result<(), String> {
-    {
+fn set_settings(app: State<'_, AppState>, mut settings: Settings) -> Result<(), String> {
+    // Preserve the backend-managed service token so stale frontend snapshots
+    // never overwrite a freshly rotated token.
+    let to_save = {
         let mut current = app.settings.lock().unwrap();
-        *current = settings.clone();
-    }
-    app.http.set_token(&settings.token);
-    store::save_settings(&settings)
+        settings.token = current.token.clone();
+        *current = settings;
+        current.clone()
+    };
+    store::save_settings(&to_save)
 }
 
 #[tauri::command]

@@ -56,24 +56,41 @@ const INITIAL_RESULTS: ResultsState = {
   error: null,
 };
 
-/** Compare helpers for the five sort orders. */
-function compare(a: Torrent, b: Torrent, sort: SortOrder): number {
+/** Compare helpers for the five sort orders, keeping unknown ages last. */
+function compare(a: Torrent, b: Torrent, sort: SortOrder, asc: boolean): number {
+  if (sort === 2) {
+    if (a.age < 0 && b.age < 0) return 0;
+    if (a.age < 0) return 1;
+    if (b.age < 0) return -1;
+    return asc ? b.age - a.age : a.age - b.age;
+  }
+  let diff = 0;
   switch (sort) {
     case 0:
-      return b.seeders - a.seeders;
+      diff = b.seeders - a.seeders;
+      break;
     case 1:
-      return b.leechers - a.leechers;
-    case 2:
-      // Newest first: smaller age = newer. Unknown ages sink.
-      return (
-        (a.age < 0 ? Number.MAX_SAFE_INTEGER : a.age) -
-        (b.age < 0 ? Number.MAX_SAFE_INTEGER : b.age)
-      );
+      diff = b.leechers - a.leechers;
+      break;
     case 3:
-      return b.size - a.size;
+      diff = b.size - a.size;
+      break;
     case 4:
-      return a.size - b.size;
+      diff = a.size - b.size;
+      break;
   }
+  return asc ? -diff : diff;
+}
+
+/** Deduplicate torrents by non-empty id while preserving order. */
+function dedupeTorrents(list: Torrent[]): Torrent[] {
+  const seen = new Set<string>();
+  return list.filter((t) => {
+    if (!t.id) return true;
+    if (seen.has(t.id)) return false;
+    seen.add(t.id);
+    return true;
+  });
 }
 
 function BrowseIcon({ icon, size = 18 }: { icon: BrowseCardIcon; size?: number }) {
@@ -101,6 +118,8 @@ export default function App() {
   const [filters, setFilters] = useState<Filters>(EMPTY_FILTERS);
   const [sort, setSort] = useState<SortOrder>(0);
   const [sortAsc, setSortAsc] = useState(false);
+  const [savedSort, setSavedSort] = useState<SortOrder>(0);
+  const [savedSortAsc, setSavedSortAsc] = useState(false);
   const [saved, setSaved] = useState<Torrent[]>([]);
   const [activeDownloads, setActiveDownloads] = useState(0);
   const [online, setOnline] = useState(true);
@@ -130,6 +149,7 @@ export default function App() {
       .then((s) => {
         setSettings(s);
         setSort((s.sort as SortOrder) ?? 0);
+        setFilters((prev) => ({ ...prev, adult: s.adult_results }));
       })
       .catch(() => undefined);
     api
@@ -157,7 +177,9 @@ export default function App() {
   }, []);
 
   // ---- Lightweight badge polling for active downloads --------------------
+  // Skip while DownloadsView is mounted (it polls faster and updates the badge).
   useEffect(() => {
+    if (view === "downloads") return;
     let alive = true;
     const poll = () => {
       api
@@ -177,7 +199,7 @@ export default function App() {
       alive = false;
       window.clearInterval(id);
     };
-  }, []);
+  }, [view]);
 
   // ---- Theme & text size --------------------------------------------------
   useEffect(() => {
@@ -248,7 +270,12 @@ export default function App() {
 
   const updateSettings = useCallback(
     (next: Settings) => {
-      setSettings(next);
+      setSettings((prev) => {
+        if (prev && prev.adult_results !== next.adult_results) {
+          setFilters((f) => ({ ...f, adult: next.adult_results }));
+        }
+        return next;
+      });
       api.setSettings(next).catch((e) => showToast(String(e)));
     },
     [showToast],
@@ -283,7 +310,7 @@ export default function App() {
           if (!append) {
             return {
               ...r,
-              torrents: reply.torrents,
+              torrents: dedupeTorrents(reply.torrents),
               page,
               hasMore: reply.has_more,
               loading: false,
@@ -324,7 +351,13 @@ export default function App() {
       setView("search");
       setSort((settings?.sort as SortOrder) ?? 0);
       setSortAsc(false);
-      const session = await api.newSession();
+      let session: string;
+      try {
+        session = await api.newSession();
+      } catch (e) {
+        showToast(String(e));
+        return;
+      }
       const state: ResultsState = {
         ...INITIAL_RESULTS,
         mode: "search",
@@ -343,7 +376,7 @@ export default function App() {
       }
       await fetchPage(state, 0, false);
     },
-    [fetchPage, settings],
+    [fetchPage, settings, showToast],
   );
 
   const startBrowse = useCallback(
@@ -353,7 +386,13 @@ export default function App() {
       setQuery("");
       setSort(card.sort);
       setSortAsc(false);
-      const session = await api.newSession();
+      let session: string;
+      try {
+        session = await api.newSession();
+      } catch (e) {
+        showToast(String(e));
+        return;
+      }
       const state: ResultsState = {
         ...INITIAL_RESULTS,
         mode: "browse",
@@ -364,7 +403,7 @@ export default function App() {
       setResults(state);
       await fetchPage(state, 0, false);
     },
-    [fetchPage],
+    [fetchPage, showToast],
   );
 
   const returnHome = () => {
@@ -372,7 +411,7 @@ export default function App() {
     fetchingRef.current = false;
     setView("search");
     setResults(INITIAL_RESULTS);
-    setFilters(EMPTY_FILTERS);
+    setFilters({ ...EMPTY_FILTERS, adult: settings?.adult_results ?? false });
     setQuery("");
   };
 
@@ -478,9 +517,13 @@ export default function App() {
         return words.every((w) => name.includes(w));
       });
     }
-    const sorted = [...list].sort((a, b) => compare(a, b, sort));
-    return sortAsc && sort !== 2 ? sorted.reverse() : sorted;
+    return [...list].sort((a, b) => compare(a, b, sort, sortAsc));
   }, [results.torrents, filters, sort, sortAsc, disabledSites]);
+
+  const sortedSaved = useMemo(
+    () => [...saved].sort((a, b) => compare(a, b, savedSort, savedSortAsc)),
+    [saved, savedSort, savedSortAsc],
+  );
 
   const onColumnSort = (next: SortOrder) => {
     if (next === sort) {
@@ -488,6 +531,15 @@ export default function App() {
     } else {
       setSort(next);
       setSortAsc(false);
+    }
+  };
+
+  const onSavedColumnSort = (next: SortOrder) => {
+    if (next === savedSort) {
+      setSavedSortAsc((a) => !a);
+    } else {
+      setSavedSort(next);
+      setSavedSortAsc(false);
     }
   };
 
@@ -958,10 +1010,10 @@ export default function App() {
               </div>
             ) : (
               <ResultsTable
-                torrents={saved}
-                sort={sort}
-                sortAsc={sortAsc}
-                onSort={onColumnSort}
+                torrents={sortedSaved}
+                sort={savedSort}
+                sortAsc={savedSortAsc}
+                onSort={onSavedColumnSort}
                 onSave={onToggleSave}
                 onDownload={onStartDownload}
                 onCopyMagnet={onCopyMagnet}

@@ -196,10 +196,10 @@ export default function DownloadDialog({
                   </span>
                 </span>
               </button>
-              {namedTags.map((tag) => (
+              {namedTags.map((tag, i) => (
                 <button
                   type="button"
-                  key={tag.name}
+                  key={`${tag.name}-${i}`}
                   className="tag-choice"
                   disabled={starting !== null}
                   onClick={() => start(tag.name, tag.folder.trim() ? tag.folder : null)}
