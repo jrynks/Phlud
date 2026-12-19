@@ -42,6 +42,7 @@ interface ResultsState {
   hasMore: boolean;
   loading: boolean;
   error: string | null;
+  fetchedAdult: boolean;
 }
 
 const INITIAL_RESULTS: ResultsState = {
@@ -54,6 +55,7 @@ const INITIAL_RESULTS: ResultsState = {
   hasMore: false,
   loading: false,
   error: null,
+  fetchedAdult: false,
 };
 
 /** Compare helpers for the five sort orders, keeping unknown ages last. */
@@ -135,6 +137,10 @@ export default function App() {
   const suggTimer = useRef<number | undefined>(undefined);
   const fetchingRef = useRef(false);
   const activeSessionRef = useRef("");
+  const pageCacheRef = useRef<Map<number, { torrents: Torrent[]; hasMore: boolean }>>(new Map());
+  const [maxKnownPage, setMaxKnownPage] = useState(0);
+  const [checkingPeers, setCheckingPeers] = useState(false);
+  const peerCheckSeqRef = useRef(0);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -286,15 +292,94 @@ export default function App() {
     updateSettings({ ...settings, theme: resolvedDark ? "light" : "dark" });
   };
 
-  // ---- Search ---------------------------------------------------------------
-  const fetchPage = useCallback(
-    async (state: ResultsState, page: number, append: boolean) => {
-      if (append && fetchingRef.current) return;
-      fetchingRef.current = true;
-      activeSessionRef.current = state.session;
-      setResults((r) => ({ ...r, loading: true, error: null }));
+  // ---- Live UDP tracker peer verification (BEP 15) ------------------------
+  const verifyPagePeers = useCallback(
+    async (session: string, page: number, torrents: Torrent[], force = false) => {
+      const hashes = torrents
+        .filter((t) => /^[0-9a-fA-F]{40}$/.test(t.id) && (force || !t.live_checked))
+        .sort((a, b) => b.seeders - a.seeders)
+        .map((t) => t.id.toUpperCase())
+        .slice(0, 300);
+      if (hashes.length === 0) return;
+
+      const seq = ++peerCheckSeqRef.current;
+      setCheckingPeers(true);
       try {
-        const adult = settings?.adult_results ?? false;
+        const stats = await api.checkPeers(hashes, force);
+        if (peerCheckSeqRef.current !== seq || activeSessionRef.current !== session) {
+          return;
+        }
+        const applyStats = (list: Torrent[]) =>
+          list.map((t) => {
+            const key = t.id.toUpperCase();
+            const live = stats[key];
+            if (!live) return t;
+            return {
+              ...t,
+              seeders: live.seeders,
+              leechers: live.leechers,
+              live_checked: true,
+              trackers_responded: live.trackers_responded,
+            };
+          });
+
+        const cached = pageCacheRef.current.get(page);
+        if (cached) {
+          pageCacheRef.current.set(page, {
+            ...cached,
+            torrents: applyStats(cached.torrents),
+          });
+        }
+        setResults((r) => {
+          if (r.session !== session || r.page !== page) return r;
+          return { ...r, torrents: applyStats(r.torrents) };
+        });
+      } catch {
+        // Silent failure: keep indexer-reported counts if UDP trackers are blocked.
+      } finally {
+        if (peerCheckSeqRef.current === seq) {
+          setCheckingPeers(false);
+        }
+      }
+    },
+    [],
+  );
+
+  // ---- Search (paginated with per-session page cache) -----------------------
+  const fetchPage = useCallback(
+    async (state: ResultsState, page: number, adultOverride?: boolean) => {
+      if (page < 0) return;
+      activeSessionRef.current = state.session;
+      const adult = adultOverride ?? state.fetchedAdult;
+
+      // Serve already-visited pages instantly from the session cache.
+      const cached = pageCacheRef.current.get(page);
+      if (cached && state.fetchedAdult === adult) {
+        fetchingRef.current = false;
+        setResults((r) => ({
+          ...r,
+          torrents: cached.torrents,
+          page,
+          hasMore: cached.hasMore,
+          loading: false,
+          error: null,
+          fetchedAdult: adult,
+        }));
+        verifyPagePeers(state.session, page, cached.torrents, false);
+        return;
+      }
+
+      fetchingRef.current = true;
+      setCheckingPeers(false);
+      peerCheckSeqRef.current += 1;
+      setResults((r) => ({
+        ...r,
+        page,
+        loading: true,
+        error: null,
+        fetchedAdult: adult,
+      }));
+      try {
         const reply =
           state.mode === "search"
             ? await api.search(state.query, state.session, page, adult)
@@ -305,29 +390,23 @@ export default function App() {
                 adult,
               );
         if (activeSessionRef.current !== state.session) return;
+        const deduped = dedupeTorrents(reply.torrents);
+        const hasMore = reply.has_more && deduped.length > 0;
+        pageCacheRef.current.set(page, { torrents: deduped, hasMore });
+        setMaxKnownPage((prev) => Math.max(prev, page));
         setResults((r) => {
           if (r.session !== state.session) return r;
-          if (!append) {
-            return {
-              ...r,
-              torrents: dedupeTorrents(reply.torrents),
-              page,
-              hasMore: reply.has_more,
-              loading: false,
-              error: null,
-            };
-          }
-          const seen = new Set(r.torrents.map((t) => t.id).filter(Boolean));
-          const fresh = reply.torrents.filter((t) => !t.id || !seen.has(t.id));
           return {
             ...r,
-            torrents: [...r.torrents, ...fresh],
+            torrents: deduped,
             page,
-            hasMore: reply.has_more && fresh.length > 0,
+            hasMore,
             loading: false,
             error: null,
+            fetchedAdult: adult,
           };
         });
+        verifyPagePeers(state.session, page, deduped, false);
       } catch (e) {
         if (activeSessionRef.current !== state.session) return;
         setResults((r) =>
@@ -339,11 +418,11 @@ export default function App() {
         }
       }
     },
-    [settings],
+    [verifyPagePeers],
   );
 
   const startSearch = useCallback(
-    async (q: string) => {
+    async (q: string, adultOverride?: boolean) => {
       const clean = q.trim();
       if (!clean) return;
       setQuery(clean);
@@ -358,12 +437,16 @@ export default function App() {
         showToast(String(e));
         return;
       }
+      pageCacheRef.current.clear();
+      setMaxKnownPage(0);
+      const includeAdult = adultOverride ?? filters.adult;
       const state: ResultsState = {
         ...INITIAL_RESULTS,
         mode: "search",
         query: clean,
         session,
         loading: true,
+        fetchedAdult: includeAdult,
       };
       setResults(state);
       if (settings?.remember_searches) {
@@ -374,13 +457,13 @@ export default function App() {
           )
           .catch(() => undefined);
       }
-      await fetchPage(state, 0, false);
+      await fetchPage(state, 0, includeAdult);
     },
-    [fetchPage, settings, showToast],
+    [fetchPage, settings, filters.adult, showToast],
   );
 
   const startBrowse = useCallback(
-    async (cardIndex: number) => {
+    async (cardIndex: number, adultOverride?: boolean) => {
       const card = BROWSE_CARDS[cardIndex];
       setView("search");
       setQuery("");
@@ -393,22 +476,45 @@ export default function App() {
         showToast(String(e));
         return;
       }
+      pageCacheRef.current.clear();
+      setMaxKnownPage(0);
+      const includeAdult = adultOverride ?? filters.adult;
       const state: ResultsState = {
         ...INITIAL_RESULTS,
         mode: "browse",
         cardIndex,
         session,
         loading: true,
+        fetchedAdult: includeAdult,
       };
       setResults(state);
-      await fetchPage(state, 0, false);
+      await fetchPage(state, 0, includeAdult);
     },
-    [fetchPage, showToast],
+    [fetchPage, filters.adult, showToast],
+  );
+
+  const onFiltersChange = useCallback(
+    (next: Filters) => {
+      const turningAdultOn = next.adult && !filters.adult;
+      setFilters(next);
+      // If the user flips the 18+ pill ON after fetching with adult=false,
+      // re-query the backend so adult results are actually loaded.
+      if (turningAdultOn && results.session && !results.fetchedAdult && !results.loading) {
+        if (results.mode === "search" && results.query) {
+          startSearch(results.query, true);
+        } else if (results.mode === "browse" && results.cardIndex >= 0) {
+          startBrowse(results.cardIndex, true);
+        }
+      }
+    },
+    [filters.adult, results, startSearch, startBrowse],
   );
 
   const returnHome = () => {
     activeSessionRef.current = "";
     fetchingRef.current = false;
+    pageCacheRef.current.clear();
+    setMaxKnownPage(0);
     setView("search");
     setResults(INITIAL_RESULTS);
     setFilters({ ...EMPTY_FILTERS, adult: settings?.adult_results ?? false });
@@ -418,19 +524,22 @@ export default function App() {
   const resultsRef = useRef(results);
   resultsRef.current = results;
 
-  const loadMore = useCallback(() => {
-    const r = resultsRef.current;
-    if (fetchingRef.current || r.loading || !r.hasMore) return;
-    fetchPage(r, r.page + 1, true);
-  }, [fetchPage]);
+  const goToPage = useCallback(
+    (targetPage: number) => {
+      const r = resultsRef.current;
+      if (fetchingRef.current || r.loading || targetPage < 0) return;
+      if (targetPage === r.page && !r.error) return;
+      fetchPage(r, targetPage);
+    },
+    [fetchPage],
+  );
 
   // Auto-retry once back online.
   useEffect(() => {
     if (online) {
       const r = resultsRef.current;
       if (r.error && !r.loading) {
-        const append = r.torrents.length > 0;
-        fetchPage(r, append ? r.page + 1 : 0, append);
+        fetchPage(r, r.page);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -891,22 +1000,20 @@ export default function App() {
                     <span>{results.error}</span>
                     <button
                       className="btn subtle"
-                      onClick={() => {
-                        const append = results.torrents.length > 0;
-                        fetchPage(results, append ? results.page + 1 : 0, append);
-                      }}
+                      onClick={() => fetchPage(results, results.page)}
                     >
                       Retry
                     </button>
                   </div>
                 )}
 
-                {(results.torrents.length > 0 || results.loading) && (
+                {(results.torrents.length > 0 || results.loading || results.page > 0) && (
                   <div className="results-section">
                     {results.torrents.length > 0 && (
                       <FilterPanel
                         filters={filters}
-                        onChange={setFilters}
+                        defaultAdult={settings.adult_results}
+                        onChange={onFiltersChange}
                         sites={sites}
                         kinds={kinds}
                       />
@@ -919,11 +1026,45 @@ export default function App() {
                             : BROWSE_CARDS[results.cardIndex].title}
                         </span>
                         <span className="results-meta">
-                          {visible.length} {visible.length === 1 ? "result" : "results"} · sorted by{" "}
+                          {visible.length} {visible.length === 1 ? "result" : "results"}
+                          {(results.hasMore || results.page > 0 || maxKnownPage > 0) &&
+                            ` · page ${results.page + 1}`}
+                          {" · sorted by "}
                           {SORT_NAMES[sort]}
                           {sortAsc ? " ▲" : ""}
                         </span>
                       </div>
+                      {results.torrents.length > 0 && !results.loading && (
+                        <button
+                          type="button"
+                          className={`peer-check-btn ${
+                            checkingPeers
+                              ? "checking"
+                              : results.torrents.some((t) => t.live_checked)
+                                ? "verified"
+                                : ""
+                          }`}
+                          disabled={checkingPeers}
+                          title="Query live UDP trackers (BEP 15) for real seed/leech counts"
+                          onClick={() =>
+                            verifyPagePeers(results.session, results.page, results.torrents, true)
+                          }
+                        >
+                          {checkingPeers ? (
+                            <>
+                              <SpinnerIcon size={12} />
+                              <span>Checking peers…</span>
+                            </>
+                          ) : results.torrents.some((t) => t.live_checked) ? (
+                            <>
+                              <span className="peer-dot" aria-hidden="true" />
+                              <span>Live peers</span>
+                            </>
+                          ) : (
+                            <span>Check peers</span>
+                          )}
+                        </button>
+                      )}
                     </div>
                     <ResultsTable
                       torrents={visible}
@@ -937,17 +1078,55 @@ export default function App() {
                       copyingId={copyingId}
                       isSaved={(t) => savedIds.has(t.id)}
                       loading={results.loading}
-                      hasMore={results.hasMore}
-                      hasError={results.error !== null}
-                      onLoadMore={loadMore}
-                      resetScrollKey={results.session}
+                      resetScrollKey={`${results.session}:${results.page}`}
                     />
-                    {results.hasMore && !results.loading && (
-                      <div className="load-more-row">
-                        <button className="btn" onClick={loadMore}>
-                          Load more results
+                    {(results.page > 0 || results.hasMore || maxKnownPage > 0) && (
+                      <nav className="pagination-bar" aria-label="Search results pagination">
+                        <button
+                          type="button"
+                          className="btn page-nav-btn"
+                          disabled={results.loading || results.page === 0}
+                          onClick={() => goToPage(results.page - 1)}
+                        >
+                          ‹ Previous
                         </button>
-                      </div>
+                        <div className="page-numbers">
+                          {Array.from(
+                            { length: Math.max(maxKnownPage, results.page) + 1 },
+                            (_, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                className={`page-num-btn ${results.page === idx ? "active" : ""}`}
+                                aria-current={results.page === idx ? "page" : undefined}
+                                disabled={results.loading}
+                                onClick={() => goToPage(idx)}
+                              >
+                                {idx + 1}
+                              </button>
+                            ),
+                          )}
+                          {results.hasMore && (
+                            <span className="page-ellipsis" aria-hidden="true">
+                              …
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn page-nav-btn"
+                          disabled={results.loading || !results.hasMore}
+                          onClick={() => goToPage(results.page + 1)}
+                        >
+                          {results.loading ? (
+                            <>
+                              <SpinnerIcon size={13} /> Loading…
+                            </>
+                          ) : (
+                            "Next ›"
+                          )}
+                        </button>
+                      </nav>
                     )}
                   </div>
                 )}

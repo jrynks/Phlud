@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { DownloadInfo, NetworkFolder, SearchReply, Settings, Torrent } from "./types";
+import type { DownloadInfo, NetworkFolder, PeerStats, SearchReply, Settings, Torrent } from "./types";
 
 const isTauri = () =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -36,6 +36,11 @@ export const api = {
 
   fetchMagnet: (page: string, site: string) =>
     invoke<string>("fetch_magnet", { page, site }),
+
+  checkPeers: (hashes: string[], force?: boolean): Promise<Record<string, PeerStats>> =>
+    isTauri()
+      ? invoke<Record<string, PeerStats>>("check_peers", { hashes, force: force ?? false })
+      : Promise.resolve({} as Record<string, PeerStats>),
 
   openUrl: (url: string) => invoke<void>("open_url", { url }),
 

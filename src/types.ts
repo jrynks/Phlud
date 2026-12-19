@@ -11,6 +11,17 @@ export interface Torrent {
   verified: boolean;
   adult: boolean;
   id: string;
+  /** True once seeders/leechers were refreshed directly via UDP tracker scrape. */
+  live_checked?: boolean;
+  /** Number of trackers that answered the live scrape. */
+  trackers_responded?: number;
+}
+
+export interface PeerStats {
+  seeders: number;
+  leechers: number;
+  completed: number;
+  trackers_responded: number;
 }
 
 export interface NetworkFolder {

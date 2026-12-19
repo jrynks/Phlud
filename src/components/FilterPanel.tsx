@@ -18,19 +18,26 @@ export const EMPTY_FILTERS: Filters = {
 
 interface Props {
   filters: Filters;
+  defaultAdult?: boolean;
   onChange: (filters: Filters) => void;
   sites: string[];
   kinds: string[];
 }
 
-export default function FilterPanel({ filters, onChange, sites, kinds }: Props) {
+export default function FilterPanel({
+  filters,
+  defaultAdult = false,
+  onChange,
+  sites,
+  kinds,
+}: Props) {
   const set = (patch: Partial<Filters>) => onChange({ ...filters, ...patch });
   const hasFilters =
     filters.site !== "" ||
     filters.kind !== "" ||
     filters.verifiedOnly ||
     filters.words.trim() !== "" ||
-    filters.adult;
+    filters.adult !== defaultAdult;
 
   return (
     <div className="filter-panel">
@@ -95,7 +102,7 @@ export default function FilterPanel({ filters, onChange, sites, kinds }: Props) 
         <button
           type="button"
           className="btn subtle filter-reset"
-          onClick={() => onChange(EMPTY_FILTERS)}
+          onClick={() => onChange({ ...EMPTY_FILTERS, adult: defaultAdult })}
         >
           Reset
         </button>

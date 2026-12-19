@@ -139,6 +139,43 @@ impl HttpClient {
     pub async fn plain_get(&self, url: &str) -> Result<String, String> {
         self.get(url).await
     }
+
+    /// Single-attempt GET with a caller-supplied timeout for secondary search sources,
+    /// so one slow indexer never stalls the rest of the concurrent fan-out.
+    pub async fn fast_get(&self, url: &str, timeout: Duration) -> Result<String, String> {
+        let resp = self
+            .inner
+            .get(url)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        resp.text().await.map_err(|e| e.to_string())
+    }
+
+    /// Single-attempt JSON POST with a caller-supplied timeout for secondary search sources.
+    pub async fn fast_post_json(
+        &self,
+        url: &str,
+        payload: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let resp = self
+            .inner
+            .post(url)
+            .json(payload)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        resp.text().await.map_err(|e| e.to_string())
+    }
 }
 
 /// the service accepts a body when it starts with `[` or `{`, or is `null`.

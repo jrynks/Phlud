@@ -8,6 +8,8 @@ pub mod client;
 pub mod downloads;
 pub mod models;
 pub mod protocol;
+pub mod scrape;
+pub mod sources;
 pub mod store;
 pub mod tray;
 
@@ -25,6 +27,7 @@ pub struct AppState {
     pub settings: Mutex<Settings>,
     pub saved: Mutex<Vec<Torrent>>,
     pub downloads: Arc<downloads::DownloadManager>,
+    pub scrape_cache: scrape::ScrapeCache,
 }
 
 /// Result of one search/browse request.
@@ -55,6 +58,52 @@ fn new_session() -> String {
     protocol::new_session()
 }
 
+fn merge_torrents(
+    target: &mut Vec<Torrent>,
+    index: &mut std::collections::HashMap<String, usize>,
+    list: Vec<Torrent>,
+) {
+    for t in list {
+        if t.id.is_empty() {
+            target.push(t);
+            continue;
+        }
+        if let Some(&pos) = index.get(&t.id) {
+            let cur = &mut target[pos];
+            if cur.magnet.is_empty() && !t.magnet.is_empty() {
+                cur.magnet = t.magnet;
+            }
+            if cur.page.is_empty() && !t.page.is_empty() {
+                cur.page = t.page;
+            }
+            if cur.size < 0 && t.size >= 0 {
+                cur.size = t.size;
+            }
+            if cur.seeders < 0 && t.seeders >= 0 {
+                cur.seeders = t.seeders;
+            }
+            if cur.leechers < 0 && t.leechers >= 0 {
+                cur.leechers = t.leechers;
+            }
+            if cur.age < 0 && t.age >= 0 {
+                cur.age = t.age;
+            }
+            if cur.kind.is_empty() && !t.kind.is_empty() {
+                cur.kind = t.kind;
+            }
+            if t.verified {
+                cur.verified = true;
+            }
+            if t.adult {
+                cur.adult = true;
+            }
+            continue;
+        }
+        index.insert(t.id.clone(), target.len());
+        target.push(t);
+    }
+}
+
 #[tauri::command]
 async fn search(
     app: State<'_, AppState>,
@@ -69,16 +118,89 @@ async fn search(
     }
     let notify = on_token_fn(app.inner());
     let adult = adult_flag(app.inner(), adult);
-    let body = app
-        .http
-        .service_get(
-            move |token| protocol::search_url(token, &query, &session, page, adult),
-            &notify,
-        )
-        .await?;
-    let torrents = protocol::parse_results(&body)?;
-    let has_more = !torrents.is_empty();
-    Ok(SearchReply { torrents, has_more })
+    let disabled_sites: std::collections::HashSet<String> = app
+        .settings
+        .lock()
+        .unwrap()
+        .disabled_sites
+        .iter()
+        .cloned()
+        .collect();
+
+    let snowfl_query = query.clone();
+    let snowfl_fut = async {
+        let body = app
+            .http
+            .service_get(
+                move |token| protocol::search_url(token, &snowfl_query, &session, page, adult),
+                &notify,
+            )
+            .await?;
+        protocol::parse_results(&body)
+    };
+
+    let knaben_payload = protocol::knaben_search_payload(&query, page, adult);
+    let knaben_fut = async {
+        let body = app
+            .http
+            .fast_post_json(protocol::KNABEN_URL, &knaben_payload, sources::SOURCE_TIMEOUT)
+            .await?;
+        protocol::parse_knaben_results(&body, adult)
+    };
+
+    // Query apibay.org on page 0 only (it has no pagination).
+    let apibay_url = protocol::apibay_search_url(&query);
+    let apibay_disabled = disabled_sites.contains("thepiratebay");
+    let apibay_fut = async {
+        if page > 0 || apibay_disabled {
+            return Ok(Vec::new());
+        }
+        let body = app
+            .http
+            .fast_get(&apibay_url, sources::SOURCE_TIMEOUT)
+            .await?;
+        protocol::parse_apibay_results(&body, adult)
+    };
+
+    let extras_fut =
+        sources::search_extra_sources(&app.http, &query, page, adult, &disabled_sites);
+
+    let (snowfl_res, knaben_res, apibay_res, extras) =
+        tokio::join!(snowfl_fut, knaben_fut, apibay_fut, extras_fut);
+
+    let snowfl_has_more = snowfl_res
+        .as_ref()
+        .map(|list| !list.is_empty())
+        .unwrap_or(false);
+    let knaben_has_more = knaben_res
+        .as_ref()
+        .map(|(_, more)| *more)
+        .unwrap_or(false);
+
+    let apibay_ok = page == 0 && !apibay_disabled && apibay_res.is_ok();
+    if snowfl_res.is_err() && knaben_res.is_err() && !apibay_ok && !extras.any_ok {
+        return Err(snowfl_res.unwrap_err());
+    }
+
+    let mut merged = Vec::new();
+    let mut index = std::collections::HashMap::new();
+    if let Ok(list) = snowfl_res {
+        merge_torrents(&mut merged, &mut index, list);
+    }
+    if let Ok(list) = apibay_res {
+        merge_torrents(&mut merged, &mut index, list);
+    }
+    if let Ok((list, _)) = knaben_res {
+        merge_torrents(&mut merged, &mut index, list);
+    }
+    for list in extras.results {
+        merge_torrents(&mut merged, &mut index, list);
+    }
+
+    Ok(SearchReply {
+        torrents: merged,
+        has_more: snowfl_has_more || knaben_has_more || extras.has_more,
+    })
 }
 
 #[tauri::command]
@@ -135,6 +257,16 @@ async fn suggestions(
         .filter(|s| !s.is_empty())
         .take(6)
         .collect())
+}
+
+/// Scrape live seeders/leechers across public UDP trackers (BEP 15).
+#[tauri::command]
+async fn check_peers(
+    app: State<'_, AppState>,
+    hashes: Vec<String>,
+    force: Option<bool>,
+) -> Result<std::collections::HashMap<String, scrape::PeerStats>, String> {
+    Ok(scrape::check_peers(&app.scrape_cache, hashes, force.unwrap_or(false)).await)
 }
 
 /// Resolve a torrent page URL to its magnet link via the service.
@@ -271,6 +403,7 @@ pub fn run() {
             settings: Mutex::new(settings),
             saved: Mutex::new(saved),
             downloads: downloads_mgr,
+            scrape_cache: scrape::ScrapeCache::new(),
         })
         .setup(move |app| {
             tray::setup(app)?;
@@ -311,6 +444,7 @@ pub fn run() {
             browse,
             suggestions,
             fetch_magnet,
+            check_peers,
             open_url,
             copy_text,
             get_settings,
